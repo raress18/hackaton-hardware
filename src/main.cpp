@@ -26,6 +26,12 @@
 //   0x01 LOC    gid(8) mid(4) blob(<=48)    salveaza locatia + raspuns
 //   0x02 FOCUS  gid(8) mid(4) tinta(4)      cere update rapid de la tinta +
 //   raspuns
+//   0x03 SIGHT  n(1..3) {gid(8) mid(4) rssi(1) varsta_s(2)}*n blob_releu(<=47)
+//               releu: "am auzit membrul mid din grupul gid"; fiecare
+//               observatie merge la casa grupului ei, salvata cu blob =
+//               rssi | blob_releu si marcata prin releu (bitul 7 din len in
+//               0x81). O locatie mai noua (directa) are prioritate.
+//               Raspuns: 0x83 acceptate(1).
 // Raspuns pe TX (notify; partile se impart dupa MTU-ul negociat, cel mult
 // MTU-3 octeti pe notificare; la MTU 247 ~4 membri cu blob de 46 B / parte):
 //   0x81 MEMBRI part(1) ultim(1) focusSec(2) n(1) {mid(4) varstaSec(2) len(1)
@@ -131,7 +137,10 @@ static const uint16_t CONN_SERIAL = 0xFFFF; // "telefonul" din Serial Monitor
 // Cadre ESP-NOW
 // ---------------------------------------------------------------------------
 enum : uint8_t { T_HELLO = 1, T_LSA = 2, T_DATA = 3 };
-enum : uint8_t { K_LOC = 1, K_FOCUS = 2, K_REPLY = 3 };
+enum : uint8_t { K_LOC = 1, K_FOCUS = 2, K_REPLY = 3, K_SIGHT = 4 };
+static const uint8_t LEN_RELAY = 0x80; // bitul 7 din len in 0x81: prin releu
+static const int SIGHT_MAX = 3;        // observatii intr-un 0x03
+static const size_t SIGHT_ENT = 15;    // gid(8) mid(4) rssi(1) varsta(2)
 
 #pragma pack(push, 1)
 struct HelloHdr {
@@ -253,6 +262,7 @@ struct Entry { // rolul de casa
   uint32_t mid;
   uint32_t ts;
   uint32_t focusUntil; // 0 = fara focus
+  bool relay;          // locatie raportata prin releu (blob = rssi | blob_releu)
   uint8_t len;
   uint8_t blob[MAX_BLOB];
 };
@@ -886,9 +896,31 @@ static void homeHandle(uint16_t src, uint8_t kind, const LocMsg &m) {
     logf("CASA: primesc grupul %08lX dar inelul meu zice %04X (topologie in "
          "schimbare)",
          (unsigned long)m.gid, homeOf(m.gid));
+  if (kind == K_SIGHT) {
+    // Observatie prin releu: membrul m.mid a fost auzit acum m.target secunde
+    // de un alt telefon. Blob = rssi(1) | blob_releu. Fara raspuns.
+    uint32_t ageMs = min(m.target, (uint32_t)(ENTRY_TTL_MS / 1000)) * 1000;
+    uint32_t obsTs = now - ageMs;
+    Entry *e = entryFind(m.gid, m.mid);
+    // o locatie mai noua (directa sau prin alt releu) are prioritate
+    if (e && e->len && (int32_t)(e->ts - obsTs) >= 0) {
+      logf("CASA: releu pentru %08lX ignorat (am o locatie mai noua)",
+           (unsigned long)m.mid);
+      return;
+    }
+    e = entryUpsert(m.gid, m.mid);
+    e->ts = obsTs;
+    e->relay = true;
+    e->len = m.len;
+    memcpy(e->blob, m.blob, m.len);
+    logf("CASA: %08lX vazut prin releu (rssi %d, acum %lus) de la %04X",
+         (unsigned long)m.mid, (int8_t)m.blob[0], (unsigned long)m.target, src);
+    return;
+  }
   if (kind == K_LOC) {
     Entry *e = entryUpsert(m.gid, m.mid);
     e->ts = now;
+    e->relay = false;
     e->len = m.len;
     memcpy(e->blob, m.blob, m.len);
   } else {
@@ -918,7 +950,7 @@ static void homeHandle(uint16_t src, uint8_t kind, const LocMsg &m) {
       off = sizeof(ReplyHdr);
     }
     ReplyEnt re = {e.mid, (uint16_t)min((now - e.ts) / 1000, (uint32_t)0xFFFF),
-                   e.len};
+                   (uint8_t)(e.len | (e.relay ? LEN_RELAY : 0))};
     memcpy(body + off, &re, sizeof(re));
     memcpy(body + off + sizeof(re), e.blob, e.len);
     off += need;
@@ -980,7 +1012,8 @@ static void sendMembers(Pend &p, const ReplyHdr &rh, const uint8_t *ents,
   };
   size_t i = 0;
   for (int k = 0; k < rh.n; k++) {
-    size_t need = sizeof(ReplyEnt) + ents[i + offsetof(ReplyEnt, len)];
+    size_t need =
+        sizeof(ReplyEnt) + (ents[i + offsetof(ReplyEnt, len)] & ~LEN_RELAY);
     if (6 + need > maxPay) {
       logf("MTU %u prea mic pentru o intrare de %u B, o sar", mtu,
            (unsigned)need);
@@ -1017,11 +1050,19 @@ static void onReply(const uint8_t *b, size_t blen) {
     if (off + sizeof(re) > blen)
       return;
     memcpy(&re, b + off, sizeof(re));
-    if (re.len > MAX_BLOB || off + sizeof(re) + re.len > blen)
+    bool relay = re.len & LEN_RELAY;
+    uint8_t rl = re.len & ~LEN_RELAY;
+    if (rl > MAX_BLOB || off + sizeof(re) + rl > blen)
       return;
-    if (p->text)
-      tell(p->conn, "%.*s (acum %us)", re.len, b + off + sizeof(re), re.age);
-    off += sizeof(re) + re.len;
+    if (p->text) {
+      const uint8_t *bb = b + off + sizeof(re);
+      if (relay && rl >= 1)
+        tell(p->conn, "%08lX prin releu, rssi %d: %.*s (acum %us)",
+             (unsigned long)re.mid, (int8_t)bb[0], rl - 1, bb + 1, re.age);
+      else
+        tell(p->conn, "%.*s (acum %us)", rl, bb, re.age);
+    }
+    off += sizeof(re) + rl;
   }
   p->got += rh.n;
   if (p->text) {
@@ -1044,7 +1085,7 @@ static void deliverData(const uint8_t *f, size_t len) {
   memcpy(&h, f, sizeof(h));
   const uint8_t *b = f + sizeof(h);
   size_t blen = len - sizeof(h);
-  if (h.kind == K_LOC || h.kind == K_FOCUS) {
+  if (h.kind == K_LOC || h.kind == K_FOCUS || h.kind == K_SIGHT) {
     LocMsg m;
     if (blen < LOC_HDR || blen > sizeof(m))
       return;
@@ -1105,9 +1146,51 @@ static void startReq(uint16_t conn, bool text, uint8_t kind, uint64_t gid,
 // ---------------------------------------------------------------------------
 // Comenzi: binar (aplicatia) si text (teste)
 // ---------------------------------------------------------------------------
+// 0x03 SIGHT: 0x03 | n | n x {gid(8) mid(4) rssi(int8) varsta(uint16)} |
+// blob_releu(0..47). Fiecare observatie pleaca (DATA K_SIGHT, fara raspuns)
+// spre casa grupului observat, cu blob = rssi | blob_releu.
+// Raspuns imediat: 0x83 | cate observatii au plecat spre casa lor.
+static void handleSight(uint16_t conn, const uint8_t *d, size_t len) {
+  uint8_t n = len >= 2 ? d[1] : 0;
+  size_t hdr = 2 + (size_t)n * SIGHT_ENT;
+  if (n < 1 || n > SIGHT_MAX || len < hdr || len - hdr > MAX_BLOB - 1) {
+    sendErr(conn, false, 3);
+    return;
+  }
+  const uint8_t *rblob = d + hdr;
+  size_t rlen = len - hdr;
+  uint8_t ok = 0;
+  for (int i = 0; i < n; i++) {
+    const uint8_t *e = d + 2 + i * SIGHT_ENT;
+    LocMsg m = {};
+    uint16_t age;
+    memcpy(&m.gid, e, 8);
+    memcpy(&m.mid, e + 8, 4);
+    memcpy(&age, e + 13, 2);
+    m.target = age; // la K_SIGHT, target = varsta observatiei in secunde
+    m.blob[0] = e[12]; // rssi
+    memcpy(m.blob + 1, rblob, rlen);
+    m.len = 1 + rlen;
+    uint16_t home = homeOf(m.gid);
+    logf("SIGHT %08lX/%08lX rssi %d acum %us -> casa %04X",
+         (unsigned long)m.gid, (unsigned long)m.mid, (int8_t)e[12], age, home);
+    if (sendData(home, K_SIGHT, &m, LOC_HDR + m.len))
+      ok++;
+  }
+  uint8_t r[2] = {0x83, ok};
+  if (conn != CONN_SERIAL)
+    notifyRetry(conn, r, 2);
+  else
+    tell(conn, "[%s] SIGHT: %u din %u observatii trimise", myName, ok, n);
+}
+
 static void handleBin(uint16_t conn, const uint8_t *d, size_t len) {
   uint64_t gid;
   uint32_t mid, target;
+  if (d[0] == 0x03) {
+    handleSight(conn, d, len);
+    return;
+  }
   if (d[0] == 0x01 && len >= 13 && len - 13 <= MAX_BLOB) {
     memcpy(&gid, d + 1, 8);
     memcpy(&mid, d + 9, 4);
