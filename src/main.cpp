@@ -41,6 +41,8 @@
 // (scanare activa), fara conectare, si o foloseste la localizarea dupa RSSI.
 //
 // Mod text, pentru teste (nRF Connect -> UART, sau Serial Monitor):
+//   <grup>: textul QR (festmesh:g1:<cheie>[:nume]) sau doar cheia base64url
+//   (43 car.) -> acelasi grup ca telefonul; altfel un nume (doar Serial)
 //   L <grup> <nume> <text>      trimite "locatia" <text> la casa grupului
 //   F <grup> <nume> <prieten>   mod focus pe <prieten>
 //   S [grup]                    stare: vecini, ETX, rute (+ casa grupului)
@@ -61,6 +63,8 @@
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <mbedtls/base64.h>
+#include <mbedtls/sha256.h>
 #include <stdarg.h>
 #include <stddef.h>
 
@@ -298,11 +302,45 @@ static uint32_t fnv32(const void *d, size_t n) {
     h = (h ^ p[i]) * 16777619u;
   return h;
 }
-static uint64_t fnv64(const char *s) {
-  uint64_t h = 1469598103934665603ull;
-  for (; *s; s++)
-    h = (h ^ (uint8_t)*s) * 1099511628211ull;
-  return h;
+// gid pentru modul text, la fel ca aplicatia (GroupKey.kt):
+//   QR = "festmesh:g1:<cheie 32 B, base64url fara padding, 43 car.>[:<nume>]"
+//   gid = SHA-256(cei 32 B decodati)[0..8]   (numele nu intra in gid)
+// <grup> poate fi textul QR intreg sau doar cele 43 de caractere ale cheii.
+// Altfel (nume obisnuit, pentru demo din Serial): SHA-256 pe octetii textului.
+// Cei 8 B se pun in uint64_t exact cum ii primeste handleBin() de la telefon.
+static bool qrKey(const char *s, uint8_t key[32]) {
+  static const char PFX[] = "festmesh:g1:";
+  if (!strncmp(s, PFX, sizeof(PFX) - 1))
+    s += sizeof(PFX) - 1;
+  const char *end = strchr(s, ':');
+  size_t n = end ? (size_t)(end - s) : strlen(s);
+  if (n != 43)
+    return false;
+  unsigned char b64[45];
+  for (size_t i = 0; i < n; i++) {
+    char c = s[i];
+    if (c == '-')
+      c = '+';
+    else if (c == '_')
+      c = '/';
+    else if (!isalnum((unsigned char)c))
+      return false;
+    b64[i] = c;
+  }
+  b64[43] = '=';
+  b64[44] = 0;
+  size_t olen = 0;
+  return mbedtls_base64_decode(key, 32, &olen, b64, 44) == 0 && olen == 32;
+}
+static uint64_t groupGid(const char *s) {
+  uint8_t key[32], h[32];
+  if (qrKey(s, key))
+    mbedtls_sha256(key, 32, h, 0);
+  else
+    mbedtls_sha256((const uint8_t *)s, strlen(s), h, 0);
+  uint64_t gid;
+  memcpy(&gid, h, 8);
+  return gid;
 }
 
 static uint32_t ledOffAt = 0;
@@ -1018,8 +1056,13 @@ static void status(uint16_t conn, const char *grp) {
          posLon / 1e7, posH / 10.0f, mapVer);
   else
     tell(conn, "pozitie: nesetata (P <lat> <lon> [h_m])");
-  if (grp && *grp)
-    tell(conn, "grupul '%s' are casa %04X", grp, homeOf(fnv64(grp)));
+  if (grp && *grp) {
+    uint64_t g = groupGid(grp);
+    uint8_t b[8];
+    memcpy(b, &g, 8);
+    tell(conn, "grupul '%s': gid %02x%02x%02x%02x%02x%02x%02x%02x, casa %04X",
+         grp, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], homeOf(g));
+  }
   for (uint16_t b : blocked)
     if (b)
       tell(conn, "ignor nodul %04X (X %04X ca sa anulezi)", b, b);
@@ -1114,10 +1157,10 @@ static void handleText(uint16_t conn, char *s) {
   while (*arg == ' ')
     arg++;
 
-  char grp[32], nume[32], prieten[32];
+  char grp[128], nume[32], prieten[32];
   int pos = 0;
   if (c == 'L') {
-    if (sscanf(arg, "%31s %31s %n", grp, nume, &pos) < 2) {
+    if (sscanf(arg, "%127s %31s %n", grp, nume, &pos) < 2) {
       tell(conn, "folosire: L <grup> <nume> <text>");
       return;
     }
@@ -1125,14 +1168,14 @@ static void handleText(uint16_t conn, char *s) {
     int bl = snprintf(blob, sizeof(blob), "%s: %s", nume, arg + pos);
     if (bl > (int)MAX_BLOB)
       bl = MAX_BLOB;
-    startReq(conn, true, K_LOC, fnv64(grp), fnv32(nume, strlen(nume)), 0,
+    startReq(conn, true, K_LOC, groupGid(grp), fnv32(nume, strlen(nume)), 0,
              (const uint8_t *)blob, bl);
   } else if (c == 'F') {
-    if (sscanf(arg, "%31s %31s %31s", grp, nume, prieten) != 3) {
+    if (sscanf(arg, "%127s %31s %31s", grp, nume, prieten) != 3) {
       tell(conn, "folosire: F <grup> <nume> <prieten>");
       return;
     }
-    startReq(conn, true, K_FOCUS, fnv64(grp), fnv32(nume, strlen(nume)),
+    startReq(conn, true, K_FOCUS, groupGid(grp), fnv32(nume, strlen(nume)),
              fnv32(prieten, strlen(prieten)), nullptr, 0);
   } else if (c == 'S') {
     status(conn, arg);
