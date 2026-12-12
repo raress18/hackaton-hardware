@@ -1,30 +1,61 @@
-// TEST gateway: BLE (NimBLE) + ESP-NOW, cu "case" de grup alese prin consistent
-// hashing.
+// FestMesh gateway - firmware ESP32. Arhitectura si motivele ei: vezi
+// CLAUDE.md.
 //
-// Telefon --BLE--> GW origine --ESP-NOW--> CASA grupului --ESP-NOW--> GW-urile
-// membrilor --BLE--> Telefon
+//   telefon --BLE--> gateway --ESP-NOW--> ... --ESP-NOW--> casa grupului
+//   telefon <--BLE-- gateway <--ESP-NOW-- ... <--ESP-NOW--      (raspuns)
 //
-// - Toate gateway-urile anunta acelasi serviciu BLE; numele arata incarcarea:
-// "FMF-GW1 1/2".
-//   Cand e plin, gateway-ul nu mai face advertising (refuza telefoane noi).
-// - Inelul: fiecare gateway activ are pozitia fnv32(MAC). Casele unui grup sunt
-// primele
-//   HOME_REPLICAS gateway-uri ACTIVE de pe inel, pornind de la fnv32(id_grup).
-//   REG merge la toate casele (replici), POS merge la casa primara. Daca
-//   primara cade, urmatoarea devine primara si are deja inregistrarile ->
-//   failover imediat.
-// - Stare "soft": inregistrarile se reimprospateaza la REG_REFRESH_MS si expira
-// dupa REG_TTL_MS.
+// Plan de control (doar intre gateway-uri):
+//   HELLO  broadcast la ~2.5 s, doar catre vecinii directi, fara retransmitere.
+//          Contine vecinii auziti + cat de bine ii auzim. De aici: ETX =
+//          1/(df*dr). Vecin fara HELLO 10 s -> legatura moarta.
+//   LSA    flooding cu numar de secventa (dedup): vecinii + costul (ETX).
+//          La schimbare + reimprospatare la 3 min. Dijkstra -> tabela de
+//          rutare.
+// Plan de date:
+//   DATA   unicast hop cu hop (src, dst, TTL), NICIODATA flooding.
 //
-// Comenzi text din nRF Connect (caracteristica CMD, Text/UTF-8):
-//   J <grup> <nume>   intra in grup        ex: J prieteni andrei
-//   P <text>          trimite "pozitia"    ex: P 44.4268,26.1025
-//   S                 stare (gateway, case, RSSI)
-//   L                 iese din grup
-// Raspunsurile si mesajele prietenilor vin ca notificari pe caracteristica EVT.
+// Casa grupului: consistent hashing, FNV-1a, 16 noduri virtuale per gateway,
+// inel din gateway-urile accesibile (din link-state). Casa tine ultima locatie
+// a fiecarui membru (soft state, expira) si raspunde cu locatiile celorlalti.
+// Nu exista registru "telefon -> gateway".
+//
+// Telefon <-> gateway: Nordic UART Service, fara pairing, conexiuni scurte
+// (gateway-ul inchide orice conexiune dupa CONN_MAX_MS).
+// Protocol binar pe RX (little endian), payload-ul (blob) e opac pentru
+// gateway:
+//   0x01 LOC    gid(8) mid(4) blob(<=48)    salveaza locatia + raspuns
+//   0x02 FOCUS  gid(8) mid(4) tinta(4)      cere update rapid de la tinta +
+//   raspuns
+// Raspuns pe TX (notify; telefonul trebuie sa negocieze MTU >= 247):
+//   0x81 MEMBRI part(1) ultim(1) focusSec(2) n(1) {mid(4) varstaSec(2) len(1)
+//   blob}*n
+//        focusSec > 0: cineva din grup te urmareste, trimite des inca focusSec
+//        secunde
+//   0x82 EROARE cod(1): 1 casa inaccesibila, 2 timeout, 3 cadru invalid, 4
+//   ocupat
+// Advertising (la 100 ms): serviciul NUS + manufacturer data {0xFFFF, id(2),
+// putere dBm(1), incarcare(1)}.
+// Scan response: numele FestGW-XXXX + (daca e setata) pozitia gateway-ului ca
+// service data UUID16 0xFFF0: lat(int32, grade*1e7) lon(int32, grade*1e7)
+// h(uint8, decimetri) versiuneHarta(uint8). Telefonul o citeste la scanare
+// (scanare activa), fara conectare, si o foloseste la localizarea dupa RSSI.
+//
+// Mod text, pentru teste (nRF Connect -> UART, sau Serial Monitor):
+//   L <grup> <nume> <text>      trimite "locatia" <text> la casa grupului
+//   F <grup> <nume> <prieten>   mod focus pe <prieten>
+//   S [grup]                    stare: vecini, ETX, rute (+ casa grupului)
+//   P <lat> <lon> [h_m]         seteaza pozitia gateway-ului (salvata in NVS)
+//   P sterge                    sterge pozitia;  P  -> afiseaza pozitia
+//   M <n>                       versiunea hartii anuntata (0..255)
+//                               Prin BLE, P si M cer PIN-ul: P <pin> <lat> ...
+//   X <id>                      (doar Serial) ignora nodul <id> (hex):
+//   simuleaza
+//                               ca e in afara razei, pentru test multi-hop pe
+//                               birou
 
 #include <Arduino.h>
 #include <NimBLEDevice.h>
+#include <Preferences.h>
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
@@ -33,154 +64,220 @@
 #include <stdarg.h>
 #include <stddef.h>
 
+#ifndef ESPNOW_CHANNEL
+#define ESPNOW_CHANNEL 1
+#endif
+#ifndef LED_PIN
+#define LED_PIN 2
+#endif
+#ifndef LED_ACTIVE_LOW
+#define LED_ACTIVE_LOW 0
+#endif
+#ifndef BLE_TX_DBM
+#define BLE_TX_DBM 9
+#endif
+#ifndef ADMIN_PIN
+#define ADMIN_PIN "1234"
+#endif
+#define POS_UUID16 0xFFF0 // service data cu pozitia gateway-ului (valoare de test)
+#define ADV_ITVL_UNITS 160 // 160 * 0.625 ms = 100 ms
 
-#if __has_include(<esp_arduino_version.h>)
-#include <esp_arduino_version.h>
-#endif
-#ifndef ESP_ARDUINO_VERSION_MAJOR
-#define ESP_ARDUINO_VERSION_MAJOR 2
-#endif
-
-#ifndef GW_NAME
-#define GW_NAME "FMF-GW"
-#endif
-#ifndef NET_ID
-#define NET_ID 0x44
-#endif
-#ifndef WIFI_CHANNEL
-#define WIFI_CHANNEL 1
-#endif
-#ifndef MAX_PHONES
-#define MAX_PHONES 2
-#endif
-
-// Nordic UART Service (NUS) - recunoscut automat de "Serial Bluetooth Terminal"
-#define SVC_UUID "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
-#define CMD_UUID                                                               \
-  "6E400002-B5A3-F393-E0A9-E50E24DCCA9E" // telefon -> GW (write, text)
-#define EVT_UUID                                                               \
-  "6E400003-B5A3-F393-E0A9-E50E24DCCA9E" // GW -> telefon (notify, text)
-
-static const int HOME_REPLICAS = 2;
-static const uint32_t HELLO_MS = 500;
-static const uint32_t GW_TIMEOUT_MS = 2000;
-static const uint32_t REG_REFRESH_MS = 5000;
-static const uint32_t REG_TTL_MS = 15000;
-static const int RSSI_WEAK =
-    -70; // sub asta: semnal slab, telefonul ar trebui sa caute alt GW
-static const int RSSI_OK = -65; // histerezis: revine la "bun" abia peste -65
+#define NUS_SVC "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+#define NUS_RX "6E400002-B5A3-F393-E0A9-E50E24DCCA9E" // telefon -> GW (write)
+#define NUS_TX "6E400003-B5A3-F393-E0A9-E50E24DCCA9E" // GW -> telefon (notify)
 
 // ---------------------------------------------------------------------------
-// Pachet ESP-NOW
+// Parametri
 // ---------------------------------------------------------------------------
-enum PktType : uint8_t { PT_HELLO = 1, PT_REG, PT_UNREG, PT_POS, PT_FWD };
-static const char *typeName(uint8_t t) {
-  switch (t) {
-  case PT_HELLO:
-    return "HELLO";
-  case PT_REG:
-    return "REG";
-  case PT_UNREG:
-    return "UNREG";
-  case PT_POS:
-    return "POS";
-  case PT_FWD:
-    return "FWD";
-  }
-  return "?";
-}
+static const uint32_t HELLO_MS = 2500;
+static const uint32_t HELLO_JITTER_MS = 300;
+static const uint32_t NBR_DEAD_MS = 10000;
+static const int ETX_WINDOW = 10; // cate HELLO-uri intra in calculul ETX
+static const float LINK_MIN_Q =
+    0.1f; // df*dr minim pentru o legatura (ETX <= 10)
+static const uint32_t LSA_MIN_GAP_MS = 2000;   // intre doua LSA-uri proprii
+static const uint32_t LSA_SOFT_GAP_MS = 10000; // pentru schimbari mici de cost
+static const uint32_t LSA_REFRESH_MS = 180000;
+static const uint32_t LSA_MAX_AGE_MS = 600000;
+static const uint8_t DATA_TTL = 32;
+static const int VNODES = 16;
 
-static const size_t MAX_TEXT = 160;
-static const size_t NAME_LEN = 16;
+static const uint32_t ENTRY_TTL_MS =
+    180000; // locatie nereimprospatata -> stearsa
+static const uint32_t FOCUS_MS = 120000;
+static const uint32_t REQ_TIMEOUT_MS = 3000;
+static const uint32_t CONN_MAX_MS = 10000;
+
+static const int MAX_NBR = 12; // + broadcast = 13 peeri ESP-NOW (limita e 20)
+static const int MAX_NODES = 64;
+static const int MAX_ENTRIES = 128;
+static const int MAX_PENDING = 8;
+static const size_t MAX_BLOB = 48;
+static const size_t FRAME_MAX = 250; // ESP-NOW v1
+static const uint8_t MAGIC = 0xFE;
+static const uint16_t CONN_SERIAL = 0xFFFF; // "telefonul" din Serial Monitor
+
+// ---------------------------------------------------------------------------
+// Cadre ESP-NOW
+// ---------------------------------------------------------------------------
+enum : uint8_t { T_HELLO = 1, T_LSA = 2, T_DATA = 3 };
+enum : uint8_t { K_LOC = 1, K_FOCUS = 2, K_REPLY = 3 };
 
 #pragma pack(push, 1)
-struct Packet {
-  uint16_t magic;
-  uint8_t type;
+struct HelloHdr {
+  uint8_t magic, type;
+  uint16_t id, seq;
+  uint8_t n;
+};
+struct HelloEnt {
+  uint16_t id;
+  uint8_t q; // cat de bine aud HELLO-urile acestui vecin, 0..255
+};
+struct LsaHdr {
+  uint8_t magic, type;
+  uint16_t origin;
   uint32_t seq;
-  uint64_t gid;          // id grup (REG/UNREG/POS/FWD)
-  char member[NAME_LEN]; // nume membru; la HELLO = numele gateway-ului
-  uint8_t origin[6];     // GW-ul unde e conectat telefonul expeditor (POS/FWD)
-  uint8_t load, maxp;    // HELLO: incarcare
-  uint8_t tlen;
-  char text[MAX_TEXT];
+  uint8_t n;
+};
+struct LsaEnt {
+  uint16_t id, cost; // cost = ETX * 10
+};
+struct DataHdr {
+  uint8_t magic, type;
+  uint16_t src, dst;
+  uint8_t ttl, kind;
+};
+struct LocMsg { // K_LOC / K_FOCUS
+  uint16_t req;
+  uint64_t gid;
+  uint32_t mid, target;
+  uint8_t len;
+  uint8_t blob[MAX_BLOB];
+};
+struct ReplyHdr { // K_REPLY
+  uint16_t req;
+  uint64_t gid;
+  uint8_t part, last;
+  uint16_t focusSec;
+  uint8_t n;
+};
+struct ReplyEnt {
+  uint32_t mid;
+  uint16_t age;
+  uint8_t len; // urmeaza blob[len]
 };
 #pragma pack(pop)
-static const size_t PKT_HDR = offsetof(Packet, text);
-static const uint16_t PKT_MAGIC = 0xE700 | (NET_ID & 0xFF);
-static_assert(sizeof(Packet) <= ESP_NOW_MAX_DATA_LEN, "pachet prea mare");
+static const size_t LOC_HDR = offsetof(LocMsg, blob);
+static_assert(sizeof(HelloHdr) + MAX_NBR * sizeof(HelloEnt) <= FRAME_MAX,
+              "HELLO");
+static_assert(sizeof(LsaHdr) + MAX_NBR * sizeof(LsaEnt) <= FRAME_MAX, "LSA");
+static_assert(sizeof(DataHdr) + sizeof(LocMsg) <= FRAME_MAX, "LOC");
 
 struct NowItem {
   uint8_t mac[6];
+  int8_t rssi;
   uint8_t len;
-  uint8_t buf[ESP_NOW_MAX_DATA_LEN];
+  uint8_t buf[FRAME_MAX];
 };
 
-// Evenimente BLE (din task-ul NimBLE -> loop)
-enum BleKind : uint8_t { EV_CONN, EV_DISC, EV_WRITE };
+enum : uint8_t { EV_CONN, EV_DISC, EV_WRITE };
 struct BleEvt {
   uint8_t kind;
   uint16_t conn;
-  char addr[18];
   uint8_t len;
-  char data[MAX_TEXT + 1];
+  uint8_t data[244];
 };
 
 // ---------------------------------------------------------------------------
 // Stare
 // ---------------------------------------------------------------------------
 static QueueHandle_t nowQ, bleQ;
-static uint8_t ownMac[6];
+static uint8_t myMac[6];
+static uint16_t myId;
+static char myName[16];
+static uint32_t bootCount;
 static const uint8_t BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-static uint32_t txSeq = 0;
 
-struct Gw {
-  bool used, up;
+struct Nbr {
+  bool used, linked;
+  uint16_t id;
   uint8_t mac[6];
-  char name[NAME_LEN];
-  uint8_t load, maxp;
+  uint16_t firstSeq, lastSeq;
+  uint32_t mask; // bit 0 = ultimul HELLO primit, bit i = HELLO-ul lastSeq-i
   uint32_t lastMs;
+  uint8_t df;       // cat de bine ne aude el (din HELLO-ul lui), 0..255
+  uint16_t cost;    // ETX * 10, curent
+  uint16_t lsaCost; // costul anuntat in ultimul nostru LSA
+  int8_t rssi;
+  int syncIdx; // >= 0: ii trimitem baza de LSA-uri, intrare cu intrare
 };
-static const int MAX_GW = 16;
-static Gw gws[MAX_GW];
+static Nbr nbrs[MAX_NBR];
 
-struct Phone {
-  bool used, joined, weak;
-  uint16_t conn;
-  char addr[18];
-  char group[NAME_LEN];
-  char member[NAME_LEN];
-  uint64_t gid;
+struct Lsa {
+  bool used;
+  uint16_t origin;
+  uint32_t seq;
+  uint32_t rxMs;
+  uint8_t n;
+  LsaEnt l[MAX_NBR];
 };
-static Phone phones[MAX_PHONES + 2];
+static Lsa db[MAX_NODES];
 
-struct Reg { // tinut de case
+struct Route {
+  uint16_t id, via, cost;
+  uint8_t hops;
+};
+static Route routes[MAX_NODES];
+static int nRoutes = 0;
+
+struct VNode {
+  uint32_t h;
+  uint16_t id;
+};
+static VNode ring[MAX_NODES * VNODES];
+static int ringLen = 0;
+
+struct Entry { // rolul de casa
   bool used;
   uint64_t gid;
-  char member[NAME_LEN];
-  uint8_t gw[6];
-  uint32_t lastMs;
+  uint32_t mid;
+  uint32_t ts;
+  uint32_t focusUntil; // 0 = fara focus
+  uint8_t len;
+  uint8_t blob[MAX_BLOB];
 };
-static const int MAX_REG = 64;
-static Reg regs[MAX_REG];
+static Entry entries[MAX_ENTRIES];
+
+struct Pend { // cereri ale telefoanelor conectate aici, in asteptarea casei
+  bool used, text;
+  uint16_t req, conn;
+  uint32_t deadline;
+  uint8_t got;
+};
+static Pend pend[MAX_PENDING];
+
+struct Conn {
+  bool used;
+  uint16_t h;
+  uint32_t sinceMs;
+};
+static Conn conns[NIMBLE_MAX_CONNECTIONS];
 
 static NimBLEServer *server;
-static NimBLECharacteristic *evtChar;
-static bool advDirty = true;
-static bool ringChanged = false;
+static NimBLECharacteristic *txChar;
 
-// LED
-#define LED_PIN 2
-static uint32_t ledOffAt = 0;
-static bool ledOn = false;
-static void blink(uint32_t ms) {
-  uint32_t off = millis() + ms;
-  if (ledOn && (int32_t)(ledOffAt - off) > 0)
-    return;
-  digitalWrite(LED_PIN, HIGH);
-  ledOn = true;
-  ledOffAt = off;
-}
+static bool topoDirty = true, lsaUrgent = false, lsaSoft = false;
+static uint32_t lastLsaMs = 0, lsaCounter = 0;
+static uint16_t helloSeq = 0, reqCounter = 0;
+static uint16_t reqCur = 0, reqPrev = 0;
+static uint32_t reqBucketMs = 0;
+static uint16_t blocked[8];
+
+// Pozitia gateway-ului (pentru localizarea telefoanelor dupa RSSI)
+static bool posSet = false;
+static int32_t posLat = 0, posLon = 0; // grade * 1e7
+static uint8_t posH = 0;               // decimetri
+static uint8_t mapVer = 0;
 
 // ---------------------------------------------------------------------------
 // Utilitare
@@ -208,44 +305,23 @@ static uint64_t fnv64(const char *s) {
   return h;
 }
 
-static void copyName(char *dst, const char *src) {
-  strncpy(dst, src, NAME_LEN - 1);
-  dst[NAME_LEN - 1] = 0;
+static uint32_t ledOffAt = 0;
+static bool ledOn = false;
+static void ledWrite(bool on) {
+  digitalWrite(LED_PIN, (on ^ (LED_ACTIVE_LOW != 0)) ? HIGH : LOW);
+  ledOn = on;
+}
+static void blink(uint32_t ms) {
+  uint32_t off = millis() + ms;
+  if (ledOn && (int32_t)(ledOffAt - off) > 0)
+    return;
+  ledWrite(true);
+  ledOffAt = off;
 }
 
-static bool isSelf(const uint8_t *m) { return memcmp(m, ownMac, 6) == 0; }
-
-static Gw *findGw(const uint8_t *mac) {
-  for (auto &g : gws)
-    if (g.used && memcmp(g.mac, mac, 6) == 0)
-      return &g;
-  return nullptr;
-}
-
-static const char *gwName(const uint8_t *mac) {
-  if (isSelf(mac))
-    return GW_NAME;
-  Gw *g = findGw(mac);
-  return g ? g->name : "GW?";
-}
-
-static int phoneCount() {
-  int n = 0;
-  for (auto &p : phones)
-    n += p.used;
-  return n;
-}
-
-static Phone *phoneByConn(uint16_t c) {
-  for (auto &p : phones)
-    if (p.used && p.conn == c)
-      return &p;
-  return nullptr;
-}
-
-// Notificare text catre un telefon
+// Text catre un telefon (sau Serial)
 static void tell(uint16_t conn, const char *fmt, ...) {
-  char m[MAX_TEXT + 40];
+  char m[200];
   va_list ap;
   va_start(ap, fmt);
   int n = vsnprintf(m, sizeof(m), fmt, ap);
@@ -254,287 +330,782 @@ static void tell(uint16_t conn, const char *fmt, ...) {
     return;
   if (n > (int)sizeof(m) - 1)
     n = sizeof(m) - 1;
-  evtChar->notify((const uint8_t *)m, n, conn);
+  if (conn == CONN_SERIAL)
+    Serial.printf("  > %s\n", m);
+  else
+    txChar->notify((const uint8_t *)m, n, conn);
 }
 
-// ---------------------------------------------------------------------------
-// Inelul (consistent hashing)
-// ---------------------------------------------------------------------------
-struct RingNode {
-  uint32_t h;
-  const uint8_t *mac;
-};
-
-static int buildRing(RingNode *r) {
-  int n = 0;
-  r[n++] = {fnv32(ownMac, 6), ownMac};
-  for (auto &g : gws)
-    if (g.used && g.up)
-      r[n++] = {fnv32(g.mac, 6), g.mac};
-  // sortare simpla (n <= 17)
-  for (int i = 1; i < n; i++)
-    for (int j = i; j > 0 && r[j].h < r[j - 1].h; j--) {
-      RingNode t = r[j];
-      r[j] = r[j - 1];
-      r[j - 1] = t;
-    }
-  return n;
-}
-
-// Casele grupului: primele HOME_REPLICAS noduri active de la fnv32(gid) in
-// sensul acelor de ceas
-static int homesFor(uint64_t gid, const uint8_t **out) {
-  RingNode r[MAX_GW + 1];
-  int n = buildRing(r);
-  uint32_t gh = fnv32(&gid, sizeof(gid));
-  int start = 0;
-  while (start < n && r[start].h < gh)
-    start++;
-  if (start == n)
-    start = 0;
-  int k = n < HOME_REPLICAS ? n : HOME_REPLICAS;
-  for (int i = 0; i < k; i++)
-    out[i] = r[(start + i) % n].mac;
-  return k;
-}
-
-static String homesStr(uint64_t gid) {
-  const uint8_t *h[HOME_REPLICAS];
-  int k = homesFor(gid, h);
-  String s;
-  for (int i = 0; i < k; i++) {
-    if (i)
-      s += ", ";
-    s += gwName(h[i]);
-    if (i == 0)
-      s += "(primara)";
+static void sendErr(uint16_t conn, bool text, uint8_t code) {
+  static const char *msg[] = {"?", "casa grupului e inaccesibila",
+                              "casa nu a raspuns", "cadru invalid",
+                              "gateway ocupat"};
+  if (text) {
+    tell(conn, "[%s] eroare: %s", myName, msg[code < 5 ? code : 0]);
+  } else if (conn != CONN_SERIAL) {
+    uint8_t f[2] = {0x82, code};
+    txChar->notify(f, 2, conn);
   }
-  return s;
 }
 
 // ---------------------------------------------------------------------------
-// ESP-NOW
+// ESP-NOW: primire si trimitere
 // ---------------------------------------------------------------------------
-static void enqueueNow(const uint8_t *mac, const uint8_t *data, int len) {
-  if (len <= 0 || len > ESP_NOW_MAX_DATA_LEN)
-    return;
-  NowItem it;
-  memcpy(it.mac, mac, 6);
-  it.len = len;
-  memcpy(it.buf, data, len);
-  xQueueSend(nowQ, &it, 0);
-}
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
 static void onNowRecv(const esp_now_recv_info_t *info, const uint8_t *d,
                       int len) {
-  enqueueNow(info->src_addr, d, len);
+  if (len < 2 || len > (int)FRAME_MAX || d[0] != MAGIC)
+    return;
+  NowItem it;
+  memcpy(it.mac, info->src_addr, 6);
+  it.rssi = info->rx_ctrl ? info->rx_ctrl->rssi : 0;
+  it.len = len;
+  memcpy(it.buf, d, len);
+  xQueueSend(nowQ, &it, 0);
 }
-#else
-static void onNowRecv(const uint8_t *mac, const uint8_t *d, int len) {
-  enqueueNow(mac, d, len);
-}
-#endif
 
-static void ensurePeer(const uint8_t *mac) {
+static void addPeer(const uint8_t *mac) {
   if (esp_now_is_peer_exist(mac))
     return;
   esp_now_peer_info_t p = {};
   memcpy(p.peer_addr, mac, 6);
-  p.channel = WIFI_CHANNEL;
+  p.channel = ESPNOW_CHANNEL;
   p.ifidx = WIFI_IF_STA;
   esp_now_add_peer(&p);
 }
 
-static void handlePacket(const uint8_t *from, const Packet &p);
-
-// Trimite unui gateway (sau proceseaza local daca e chiar acest gateway)
-static void sendTo(const uint8_t *mac, Packet &p) {
-  p.magic = PKT_MAGIC;
-  p.seq = ++txSeq;
-  if (isSelf(mac)) {
-    handlePacket(ownMac, p);
-    return;
-  }
-  ensurePeer(mac);
+static bool rawSend(const uint8_t *mac, const void *d, size_t n) {
   esp_err_t e = ESP_FAIL;
   for (int i = 0; i < 5; i++) {
-    e = esp_now_send(mac, (const uint8_t *)&p, PKT_HDR + p.tlen);
+    e = esp_now_send(mac, (const uint8_t *)d, n);
     if (e != ESP_ERR_ESPNOW_NO_MEM)
       break;
     delay(2);
   }
   if (e != ESP_OK)
-    logf("send %s -> %s eroare %s", typeName(p.type), gwName(mac),
-         esp_err_to_name(e));
+    logf("esp_now_send: %s", esp_err_to_name(e));
+  return e == ESP_OK;
 }
 
-static void newPacket(Packet &p, uint8_t type) {
-  memset(&p, 0, PKT_HDR);
-  p.type = type;
-}
-
-// Inregistreaza un telefon la toate casele grupului lui
-static void registerPhone(const Phone &ph, uint8_t type = PT_REG) {
-  const uint8_t *h[HOME_REPLICAS];
-  int k = homesFor(ph.gid, h);
-  Packet p;
-  newPacket(p, type);
-  p.gid = ph.gid;
-  copyName(p.member, ph.member);
-  for (int i = 0; i < k; i++)
-    sendTo(h[i], p);
+static bool isBlocked(const uint8_t *mac) {
+  uint16_t id = (mac[4] << 8) | mac[5];
+  for (uint16_t b : blocked)
+    if (b && b == id)
+      return true;
+  return false;
 }
 
 // ---------------------------------------------------------------------------
-// Registrul (rolul de casa)
+// Vecini, HELLO, ETX
 // ---------------------------------------------------------------------------
-static void regUpsert(uint64_t gid, const char *member, const uint8_t *gw) {
-  Reg *slot = nullptr;
-  for (auto &r : regs) {
-    if (r.used && r.gid == gid && strncmp(r.member, member, NAME_LEN) == 0) {
-      slot = &r;
+static Nbr *findNbr(uint16_t id) {
+  for (auto &n : nbrs)
+    if (n.used && n.id == id)
+      return &n;
+  return nullptr;
+}
+
+// dr = fractiunea de HELLO-uri primite de la vecin din ultimele ETX_WINDOW.
+// HELLO-urile ratate dupa ultimul primit se numara dupa timp.
+static float nbrDr(const Nbr &n, uint32_t now) {
+  uint32_t missed = (now - n.lastMs) / (HELLO_MS + HELLO_JITTER_MS);
+  uint32_t mask = missed >= 32 ? 0 : n.mask << missed;
+  uint32_t window = (uint16_t)(n.lastSeq - n.firstSeq) + 1 + missed;
+  if (window > (uint32_t)ETX_WINDOW)
+    window = ETX_WINDOW;
+  return (float)__builtin_popcount(mask & ((1u << window) - 1)) / window;
+}
+
+static void sendHello() {
+  uint8_t buf[sizeof(HelloHdr) + MAX_NBR * sizeof(HelloEnt)];
+  HelloHdr *h = (HelloHdr *)buf;
+  HelloEnt *e = (HelloEnt *)(h + 1);
+  h->magic = MAGIC;
+  h->type = T_HELLO;
+  h->id = myId;
+  h->seq = ++helloSeq;
+  h->n = 0;
+  uint32_t now = millis();
+  for (auto &n : nbrs)
+    if (n.used) {
+      e[h->n].id = n.id;
+      e[h->n].q = (uint8_t)lroundf(nbrDr(n, now) * 255);
+      h->n++;
+    }
+  rawSend(BCAST, buf, sizeof(HelloHdr) + h->n * sizeof(HelloEnt));
+}
+
+static void onHello(const NowItem &it) {
+  if (it.len < sizeof(HelloHdr))
+    return;
+  HelloHdr h;
+  memcpy(&h, it.buf, sizeof(h));
+  if (h.n > MAX_NBR || it.len != sizeof(HelloHdr) + h.n * sizeof(HelloEnt) ||
+      h.id == myId)
+    return;
+  uint32_t now = millis();
+  Nbr *n = findNbr(h.id);
+  if (!n) {
+    for (auto &x : nbrs)
+      if (!x.used) {
+        n = &x;
+        break;
+      }
+    if (!n) {
+      logf("tabela de vecini plina, ignor %04X", h.id);
+      return;
+    }
+    memset(n, 0, sizeof(*n));
+    n->used = true;
+    n->id = h.id;
+    memcpy(n->mac, it.mac, 6);
+    n->firstSeq = n->lastSeq = h.seq;
+    n->mask = 1;
+    n->syncIdx = -1;
+    addPeer(it.mac);
+    logf("vecin nou %04X (rssi %d)", h.id, it.rssi);
+  } else {
+    uint16_t d = h.seq - n->lastSeq;
+    if (d == 0)
+      return; // duplicat
+    if (d < 32) {
+      n->mask = (n->mask << d) | 1;
+      n->lastSeq = h.seq;
+    } else { // a repornit sau a lipsit mult
+      n->firstSeq = n->lastSeq = h.seq;
+      n->mask = 1;
+    }
+  }
+  n->lastMs = now;
+  n->rssi = it.rssi;
+  n->df = 0;
+  const HelloEnt *e = (const HelloEnt *)(it.buf + sizeof(HelloHdr));
+  for (int i = 0; i < h.n; i++)
+    if (e[i].id == myId)
+      n->df = e[i].q;
+  blink(10);
+}
+
+// Recalculeaza starea si costul (ETX) fiecarei legaturi
+static void updateLinks(uint32_t now) {
+  for (auto &n : nbrs) {
+    if (!n.used)
+      continue;
+    if (now - n.lastMs >= NBR_DEAD_MS) {
+      logf("vecin pierdut %04X", n.id);
+      if (n.linked)
+        lsaUrgent = true;
+      esp_now_del_peer(n.mac);
+      n.used = false;
+      continue;
+    }
+    float q = nbrDr(n, now) * (n.df / 255.0f);
+    bool up = q >= LINK_MIN_Q;
+    n.cost = up ? (uint16_t)constrain(lroundf(10.0f / q), 10L, 100L) : 0;
+    if (up != n.linked) {
+      n.linked = up;
+      lsaUrgent = true;
+      logf("legatura %04X %s (ETX %.1f)", n.id, up ? "SUS" : "JOS",
+           n.cost / 10.0f);
+      if (up)
+        n.syncIdx = 0; // vecin nou: ii trimitem toata harta
+    } else if (up && abs((int)n.cost - (int)n.lsaCost) * 10 > n.lsaCost * 3) {
+      lsaSoft = true; // cost schimbat cu peste 30%
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// LSA si baza de topologie
+// ---------------------------------------------------------------------------
+static Lsa *dbFind(uint16_t id) {
+  for (auto &l : db)
+    if (l.used && l.origin == id)
+      return &l;
+  return nullptr;
+}
+static int dbIndex(uint16_t id) {
+  for (int i = 0; i < MAX_NODES; i++)
+    if (db[i].used && db[i].origin == id)
+      return i;
+  return -1;
+}
+static Lsa *dbAlloc() {
+  for (auto &l : db)
+    if (!l.used)
+      return &l;
+  return nullptr;
+}
+
+static size_t lsaFrame(const Lsa &l, uint8_t *buf) {
+  LsaHdr h = {MAGIC, T_LSA, l.origin, l.seq, l.n};
+  memcpy(buf, &h, sizeof(h));
+  memcpy(buf + sizeof(h), l.l, l.n * sizeof(LsaEnt));
+  return sizeof(h) + l.n * sizeof(LsaEnt);
+}
+
+static void originateLsa() {
+  Lsa *me = dbFind(myId);
+  if (!me) {
+    me = dbAlloc();
+    if (!me)
+      return;
+  }
+  if (++lsaCounter > 0xFFFF) { // secventa = (boot << 16) | contor
+    Preferences pr;
+    pr.begin("festmesh", false);
+    pr.putUInt("boot", ++bootCount);
+    pr.end();
+    lsaCounter = 1;
+  }
+  me->used = true;
+  me->origin = myId;
+  me->seq = (bootCount << 16) | lsaCounter;
+  me->rxMs = millis();
+  me->n = 0;
+  for (auto &n : nbrs)
+    if (n.used && n.linked) {
+      me->l[me->n++] = {n.id, n.cost};
+      n.lsaCost = n.cost;
+    }
+  uint8_t buf[FRAME_MAX];
+  rawSend(BCAST, buf, lsaFrame(*me, buf));
+  lastLsaMs = me->rxMs;
+  lsaUrgent = lsaSoft = false;
+  topoDirty = true;
+}
+
+static void onLsa(const NowItem &it) {
+  if (it.len < sizeof(LsaHdr))
+    return;
+  LsaHdr h;
+  memcpy(&h, it.buf, sizeof(h));
+  if (h.n > MAX_NBR || it.len != sizeof(LsaHdr) + h.n * sizeof(LsaEnt) ||
+      h.origin == myId)
+    return;
+  Lsa *l = dbFind(h.origin);
+  if (l && h.seq <= l->seq)
+    return; // deja vazut: aici se opreste flooding-ul
+  if (!l && !(l = dbAlloc())) {
+    logf("baza LSA plina, ignor %04X", h.origin);
+    return;
+  }
+  l->used = true;
+  l->origin = h.origin;
+  l->seq = h.seq;
+  l->rxMs = millis();
+  l->n = h.n;
+  memcpy(l->l, it.buf + sizeof(LsaHdr), h.n * sizeof(LsaEnt));
+  topoDirty = true;
+  rawSend(BCAST, it.buf, it.len); // flooding mai departe
+}
+
+// Trimite unui vecin nou, cate o intrare pe apel, toata baza de LSA-uri
+static void syncStep() {
+  for (auto &n : nbrs) {
+    if (!n.used || !n.linked || n.syncIdx < 0)
+      continue;
+    while (n.syncIdx < MAX_NODES && !db[n.syncIdx].used)
+      n.syncIdx++;
+    if (n.syncIdx >= MAX_NODES) {
+      n.syncIdx = -1;
+      continue;
+    }
+    uint8_t buf[FRAME_MAX];
+    rawSend(n.mac, buf, lsaFrame(db[n.syncIdx++], buf));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Dijkstra + inelul de consistent hashing
+// ---------------------------------------------------------------------------
+static bool lsaLists(const Lsa &a, uint16_t id) {
+  for (int i = 0; i < a.n; i++)
+    if (a.l[i].id == id)
+      return true;
+  return false;
+}
+
+static int vnodeCmp(const void *a, const void *b) {
+  const VNode *x = (const VNode *)a, *y = (const VNode *)b;
+  if (x->h != y->h)
+    return x->h < y->h ? -1 : 1;
+  return (int)x->id - (int)y->id;
+}
+
+static void addVnodes(uint16_t id) {
+  for (int v = 0; v < VNODES; v++) {
+    uint8_t k[3] = {(uint8_t)(id & 0xFF), (uint8_t)(id >> 8), (uint8_t)v};
+    ring[ringLen++] = {fnv32(k, 3), id};
+  }
+}
+
+static void computeRoutes() {
+  topoDirty = false;
+  const uint32_t INF = 0xFFFFFFFF;
+  uint32_t dist[MAX_NODES];
+  int16_t first[MAX_NODES];
+  uint8_t hops[MAX_NODES];
+  bool done[MAX_NODES];
+  for (int i = 0; i < MAX_NODES; i++) {
+    dist[i] = INF;
+    first[i] = -1;
+    hops[i] = 0;
+    done[i] = false;
+  }
+  int src = dbIndex(myId);
+  if (src >= 0)
+    dist[src] = 0;
+  while (src >= 0) {
+    int u = -1;
+    for (int i = 0; i < MAX_NODES; i++)
+      if (db[i].used && !done[i] && dist[i] != INF &&
+          (u < 0 || dist[i] < dist[u]))
+        u = i;
+    if (u < 0)
+      break;
+    done[u] = true;
+    for (int k = 0; k < db[u].n; k++) {
+      int v = dbIndex(db[u].l[k].id);
+      // legatura folosita doar daca e anuntata de ambele capete
+      if (v < 0 || done[v] || !lsaLists(db[v], db[u].origin))
+        continue;
+      uint32_t nd = dist[u] + db[u].l[k].cost;
+      int f = u == src ? v : first[u];
+      if (nd < dist[v] ||
+          (nd == dist[v] && db[f].origin < db[first[v]].origin)) {
+        dist[v] = nd;
+        first[v] = f;
+        hops[v] = hops[u] + 1;
+      }
+    }
+  }
+
+  uint32_t oldSig = 0, newSig = 0;
+  for (int i = 0; i < nRoutes; i++)
+    oldSig = oldSig * 31 + ((uint32_t)routes[i].id << 16 | routes[i].via);
+  nRoutes = 0;
+  ringLen = 0;
+  addVnodes(myId);
+  for (int i = 0; i < MAX_NODES; i++)
+    if (i != src && db[i].used && dist[i] != INF) {
+      routes[nRoutes++] = {db[i].origin, db[first[i]].origin,
+                           (uint16_t)min(dist[i], (uint32_t)0xFFFF), hops[i]};
+      newSig =
+          newSig * 31 + ((uint32_t)db[i].origin << 16 | db[first[i]].origin);
+      addVnodes(db[i].origin);
+    }
+  qsort(ring, ringLen, sizeof(VNode), vnodeCmp);
+
+  if (newSig != oldSig) {
+    logf("rute: %d noduri accesibile (+ eu)", nRoutes);
+    for (int i = 0; i < nRoutes; i++)
+      logf("  %04X via %04X, ETX %.1f, %d hop", routes[i].id, routes[i].via,
+           routes[i].cost / 10.0f, routes[i].hops);
+  }
+}
+
+static const Route *findRoute(uint16_t id) {
+  for (int i = 0; i < nRoutes; i++)
+    if (routes[i].id == id)
+      return &routes[i];
+  return nullptr;
+}
+
+// casa(grup) = primul nod virtual de pe inel cu hash >= hash(grup)
+static uint16_t homeOf(uint64_t gid) {
+  uint32_t gh = fnv32(&gid, sizeof(gid));
+  int lo = 0, hi = ringLen;
+  while (lo < hi) {
+    int mid = (lo + hi) / 2;
+    if (ring[mid].h < gh)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return ring[lo == ringLen ? 0 : lo].id;
+}
+
+// ---------------------------------------------------------------------------
+// DATA: unicast hop cu hop
+// ---------------------------------------------------------------------------
+static void deliverData(const uint8_t *f, size_t len);
+
+static bool forwardData(uint8_t *f, size_t len) {
+  DataHdr h;
+  memcpy(&h, f, sizeof(h));
+  if (h.dst == myId) {
+    deliverData(f, len);
+    return true;
+  }
+  const Route *r = findRoute(h.dst);
+  Nbr *n = r ? findNbr(r->via) : nullptr;
+  if (!n || !n->linked) {
+    logf("DATA %04X -> %04X: fara ruta", h.src, h.dst);
+    return false;
+  }
+  return rawSend(n->mac, f, len);
+}
+
+static bool sendData(uint16_t dst, uint8_t kind, const void *body,
+                     size_t blen) {
+  uint8_t f[FRAME_MAX];
+  DataHdr h = {MAGIC, T_DATA, myId, dst, DATA_TTL, kind};
+  memcpy(f, &h, sizeof(h));
+  memcpy(f + sizeof(h), body, blen);
+  return forwardData(f, sizeof(h) + blen);
+}
+
+static void onData(NowItem &it) {
+  if (it.len < sizeof(DataHdr))
+    return;
+  DataHdr h;
+  memcpy(&h, it.buf, sizeof(h));
+  if (h.dst != myId) {
+    if (h.ttl <= 1) {
+      logf("DATA %04X -> %04X: TTL expirat", h.src, h.dst);
+      return;
+    }
+    it.buf[offsetof(DataHdr, ttl)] = h.ttl - 1;
+    logf("releu DATA %04X -> %04X", h.src, h.dst);
+    blink(60);
+  }
+  forwardData(it.buf, it.len);
+}
+
+// ---------------------------------------------------------------------------
+// Rolul de casa: locatiile grupurilor (soft state)
+// ---------------------------------------------------------------------------
+static Entry *entryFind(uint64_t gid, uint32_t mid) {
+  for (auto &e : entries)
+    if (e.used && e.gid == gid && e.mid == mid)
+      return &e;
+  return nullptr;
+}
+
+static Entry *entryUpsert(uint64_t gid, uint32_t mid) {
+  Entry *e = entryFind(gid, mid);
+  if (e)
+    return e;
+  Entry *oldest = &entries[0];
+  for (auto &x : entries) {
+    if (!x.used) {
+      oldest = &x;
       break;
     }
-    if (!r.used && !slot)
-      slot = &r;
+    if ((int32_t)(x.ts - oldest->ts) < 0)
+      oldest = &x;
   }
-  if (!slot) {
-    logf("registru plin");
+  memset(oldest, 0, sizeof(*oldest));
+  oldest->used = true;
+  oldest->gid = gid;
+  oldest->mid = mid;
+  oldest->ts = millis();
+  return oldest;
+}
+
+static bool focusActive(const Entry *e, uint32_t now) {
+  return e && e->focusUntil && (int32_t)(e->focusUntil - now) > 0;
+}
+
+static void homeHandle(uint16_t src, uint8_t kind, const LocMsg &m) {
+  uint32_t now = millis();
+  if (homeOf(m.gid) != myId)
+    logf("CASA: primesc grupul %08lX dar inelul meu zice %04X (topologie in "
+         "schimbare)",
+         (unsigned long)m.gid, homeOf(m.gid));
+  if (kind == K_LOC) {
+    Entry *e = entryUpsert(m.gid, m.mid);
+    e->ts = now;
+    e->len = m.len;
+    memcpy(e->blob, m.blob, m.len);
+  } else {
+    Entry *t = entryUpsert(m.gid, m.target);
+    t->focusUntil = (now + FOCUS_MS) | 1; // 0 inseamna "fara focus"
+    logf("CASA: focus pe %08lX", (unsigned long)m.target);
+  }
+
+  // Raspuns: locatiile celorlalti membri, in una sau mai multe parti
+  uint8_t body[FRAME_MAX - sizeof(DataHdr)];
+  ReplyHdr rh = {};
+  rh.req = m.req;
+  rh.gid = m.gid;
+  Entry *me = entryFind(m.gid, m.mid);
+  rh.focusSec = focusActive(me, now) ? (me->focusUntil - now) / 1000 + 1 : 0;
+  size_t off = sizeof(ReplyHdr);
+  int total = 0;
+  for (auto &e : entries) {
+    if (!e.used || e.gid != m.gid || e.mid == m.mid || e.len == 0)
+      continue;
+    size_t need = sizeof(ReplyEnt) + e.len;
+    if (off + need > sizeof(body)) {
+      memcpy(body, &rh, sizeof(rh));
+      sendData(src, K_REPLY, body, off);
+      rh.part++;
+      rh.n = 0;
+      off = sizeof(ReplyHdr);
+    }
+    ReplyEnt re = {e.mid, (uint16_t)min((now - e.ts) / 1000, (uint32_t)0xFFFF),
+                   e.len};
+    memcpy(body + off, &re, sizeof(re));
+    memcpy(body + off + sizeof(re), e.blob, e.len);
+    off += need;
+    rh.n++;
+    total++;
+  }
+  rh.last = 1;
+  memcpy(body, &rh, sizeof(rh));
+  sendData(src, K_REPLY, body, off);
+  logf("CASA: %s grup %08lX de la %04X -> %d locatii",
+       kind == K_LOC ? "LOC" : "FOCUS", (unsigned long)m.gid, src, total);
+}
+
+// ---------------------------------------------------------------------------
+// Cereri ale telefoanelor conectate la acest gateway
+// ---------------------------------------------------------------------------
+static Pend *pendFind(uint16_t req) {
+  for (auto &p : pend)
+    if (p.used && p.req == req)
+      return &p;
+  return nullptr;
+}
+
+static void onReply(const uint8_t *b, size_t blen) {
+  if (blen < sizeof(ReplyHdr))
+    return;
+  ReplyHdr rh;
+  memcpy(&rh, b, sizeof(rh));
+  Pend *p = pendFind(rh.req);
+  if (!p) {
+    logf("raspuns %u sosit prea tarziu", rh.req);
     return;
   }
-  bool isNew = !slot->used || memcmp(slot->gw, gw, 6) != 0;
-  slot->used = true;
-  slot->gid = gid;
-  copyName(slot->member, member);
-  memcpy(slot->gw, gw, 6);
-  slot->lastMs = millis();
-  if (isNew)
-    logf("CASA: %s e acum la %s", slot->member, gwName(gw));
+  // verificam intrarile
+  size_t off = sizeof(ReplyHdr);
+  for (int i = 0; i < rh.n; i++) {
+    ReplyEnt re;
+    if (off + sizeof(re) > blen)
+      return;
+    memcpy(&re, b + off, sizeof(re));
+    if (re.len > MAX_BLOB || off + sizeof(re) + re.len > blen)
+      return;
+    if (p->text)
+      tell(p->conn, "%.*s (acum %us)", re.len, b + off + sizeof(re), re.age);
+    off += sizeof(re) + re.len;
+  }
+  p->got += rh.n;
+  if (p->text) {
+    if (rh.last) {
+      if (rh.focusSec)
+        tell(p->conn, "[%s] %u prieteni | FOCUS: trimite des inca %us", myName,
+             p->got, rh.focusSec);
+      else
+        tell(p->conn, "[%s] %u prieteni", myName, p->got);
+    }
+  } else if (p->conn != CONN_SERIAL) {
+    uint8_t out[FRAME_MAX];
+    out[0] = 0x81;
+    out[1] = rh.part;
+    out[2] = rh.last;
+    memcpy(out + 3, &rh.focusSec, 2);
+    out[5] = rh.n;
+    size_t elen = blen - sizeof(ReplyHdr);
+    memcpy(out + 6, b + sizeof(ReplyHdr), elen);
+    txChar->notify(out, 6 + elen, p->conn);
+  }
+  if (rh.last)
+    p->used = false;
 }
 
-static void regRemove(uint64_t gid, const char *member, const uint8_t *gw) {
-  for (auto &r : regs)
-    if (r.used && r.gid == gid && strncmp(r.member, member, NAME_LEN) == 0 &&
-        memcmp(r.gw, gw, 6) == 0) {
-      r.used = false;
-      logf("CASA: %s a iesit (%s)", member, gwName(gw));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Procesare pachete
-// ---------------------------------------------------------------------------
-static void handlePacket(const uint8_t *from, const Packet &p) {
-  switch (p.type) {
-  case PT_HELLO: {
-    Gw *g = findGw(from);
-    if (!g) {
-      for (auto &x : gws)
-        if (!x.used) {
-          g = &x;
-          memset(g, 0, sizeof(*g));
-          g->used = true;
-          memcpy(g->mac, from, 6);
-          break;
-        }
-      if (!g)
-        return;
-      ensurePeer(from);
-    }
-    copyName(g->name, p.member);
-    g->load = p.load;
-    g->maxp = p.maxp;
-    g->lastMs = millis();
-    if (!g->up) {
-      g->up = true;
-      ringChanged = true;
-      logf("gateway UP: %s", g->name);
-    }
-    blink(10);
-    break;
-  }
-  case PT_REG:
-    regUpsert(p.gid, p.member, from);
-    break;
-  case PT_UNREG:
-    regRemove(p.gid, p.member, from);
-    break;
-  case PT_POS: {
-    // Sunt casa: trimit FWD la fiecare gateway (distinct) care are membri in
-    // grup
-    const uint8_t *sent[MAX_REG];
-    int ns = 0;
-    for (auto &r : regs) {
-      if (!r.used || r.gid != p.gid)
-        continue;
-      if (memcmp(r.gw, p.origin, 6) == 0)
-        continue; // originea livreaza local
-      bool dup = false;
-      for (int i = 0; i < ns; i++)
-        dup |= memcmp(sent[i], r.gw, 6) == 0;
-      if (dup)
-        continue;
-      sent[ns++] = r.gw;
-      Packet f = p;
-      f.type = PT_FWD;
-      sendTo(r.gw, f);
-    }
-    logf("CASA: POS de la %s@%s -> %d gateway-uri", p.member, gwName(p.origin),
-         ns);
-    break;
-  }
-  case PT_FWD: {
-    int n = 0;
-    for (auto &ph : phones) {
-      if (!ph.used || !ph.joined || ph.gid != p.gid)
-        continue;
-      if (strncmp(ph.member, p.member, NAME_LEN) == 0)
-        continue;
-      tell(ph.conn, "%s@%s: %.*s", p.member, gwName(p.origin), p.tlen, p.text);
-      n++;
-    }
+static void deliverData(const uint8_t *f, size_t len) {
+  DataHdr h;
+  memcpy(&h, f, sizeof(h));
+  const uint8_t *b = f + sizeof(h);
+  size_t blen = len - sizeof(h);
+  if (h.kind == K_LOC || h.kind == K_FOCUS) {
+    LocMsg m;
+    if (blen < LOC_HDR || blen > sizeof(m))
+      return;
+    memcpy(&m, b, blen);
+    if (m.len > MAX_BLOB || LOC_HDR + m.len != blen)
+      return;
     blink(150);
-    logf("FWD %s@%s -> %d telefoane: %.*s", p.member, gwName(p.origin), n,
-         p.tlen, p.text);
-    break;
-  }
+    homeHandle(h.src, h.kind, m);
+  } else if (h.kind == K_REPLY) {
+    blink(150);
+    onReply(b, blen);
   }
 }
 
-static void handleNow(const NowItem &it) {
-  if (it.len < PKT_HDR || isSelf(it.mac))
+static void startReq(uint16_t conn, bool text, uint8_t kind, uint64_t gid,
+                     uint32_t mid, uint32_t target, const uint8_t *blob,
+                     size_t blen) {
+  reqCur++;
+  Pend *p = nullptr;
+  for (auto &x : pend)
+    if (!x.used) {
+      p = &x;
+      break;
+    }
+  if (!p) {
+    sendErr(conn, text, 4);
     return;
-  Packet p;
-  memcpy(&p, it.buf, it.len);
-  if (p.magic != PKT_MAGIC || p.tlen > MAX_TEXT || PKT_HDR + p.tlen != it.len)
-    return;
-  handlePacket(it.mac, p);
+  }
+  if (++reqCounter == 0)
+    reqCounter = 1;
+  *p = {true, text, reqCounter, conn, millis() + REQ_TIMEOUT_MS, 0};
+
+  uint16_t home = homeOf(gid);
+  const Route *r = findRoute(home);
+  if (text) {
+    if (home == myId)
+      tell(conn, "[%s] casa grupului: chiar eu", myName);
+    else if (r)
+      tell(conn, "[%s] casa grupului: %04X (%d hop, via %04X)", myName, home,
+           r->hops, r->via);
+  }
+  LocMsg m = {};
+  m.req = p->req;
+  m.gid = gid;
+  m.mid = mid;
+  m.target = target;
+  m.len = blen;
+  if (blen)
+    memcpy(m.blob, blob, blen);
+  logf("cerere %u %s grup %08lX -> casa %04X", p->req,
+       kind == K_LOC ? "LOC" : "FOCUS", (unsigned long)gid, home);
+  if (!sendData(home, kind, &m, LOC_HDR + blen)) {
+    p->used = false;
+    sendErr(conn, text, 1);
+  }
 }
 
 // ---------------------------------------------------------------------------
-// Comenzi de la telefon
+// Comenzi: binar (aplicatia) si text (teste)
 // ---------------------------------------------------------------------------
-static void cmdStatus(Phone &ph) {
-  int8_t rssi = 0;
-  ble_gap_conn_rssi(ph.conn, &rssi);
-  tell(ph.conn, "[%s] tel %d/%d, rssi tau %d dBm%s", GW_NAME, phoneCount(),
-       MAX_PHONES, rssi, rssi < RSSI_WEAK ? " (SLAB)" : "");
-  String g = "[" GW_NAME "] gateway-uri active:";
-  for (auto &x : gws)
-    if (x.used && x.up)
-      g += " " + String(x.name) + "(" + x.load + "/" + x.maxp + ")";
-  tell(ph.conn, "%s", g.c_str());
-  if (ph.joined)
-    tell(ph.conn, "[%s] grup %s ca %s, case: %s", GW_NAME, ph.group, ph.member,
-         homesStr(ph.gid).c_str());
+static void handleBin(uint16_t conn, const uint8_t *d, size_t len) {
+  uint64_t gid;
+  uint32_t mid, target;
+  if (d[0] == 0x01 && len >= 13 && len - 13 <= MAX_BLOB) {
+    memcpy(&gid, d + 1, 8);
+    memcpy(&mid, d + 9, 4);
+    startReq(conn, false, K_LOC, gid, mid, 0, d + 13, len - 13);
+  } else if (d[0] == 0x02 && len == 17) {
+    memcpy(&gid, d + 1, 8);
+    memcpy(&mid, d + 9, 4);
+    memcpy(&target, d + 13, 4);
+    startReq(conn, false, K_FOCUS, gid, mid, target, nullptr, 0);
+  } else {
+    sendErr(conn, false, 3);
+  }
+}
+
+static void status(uint16_t conn, const char *grp) {
+  uint32_t now = millis();
+  tell(conn, "[%s] boot #%lu, canal %d, BLE %d/%d", myName,
+       (unsigned long)bootCount, ESPNOW_CHANNEL, server->getConnectedCount(),
+       NIMBLE_MAX_CONNECTIONS);
+  for (auto &n : nbrs)
+    if (n.used)
+      tell(conn, "vecin %04X %s ETX %.1f (il aud %d%%, ma aude %d%%) rssi %d",
+           n.id, n.linked ? "OK" : "--", n.cost / 10.0f,
+           (int)lroundf(nbrDr(n, now) * 100), n.df * 100 / 255, n.rssi);
+  for (int i = 0; i < nRoutes; i++)
+    tell(conn, "ruta %04X via %04X, ETX %.1f, %d hop", routes[i].id,
+         routes[i].via, routes[i].cost / 10.0f, routes[i].hops);
+  tell(conn, "inel: %d gateway-uri", nRoutes + 1);
+  if (posSet)
+    tell(conn, "pozitie: %.7f %.7f, h %.1f m, harta v%u", posLat / 1e7,
+         posLon / 1e7, posH / 10.0f, mapVer);
   else
-    tell(ph.conn, "[%s] nu esti in niciun grup: J <grup> <nume>", GW_NAME);
+    tell(conn, "pozitie: nesetata (P <lat> <lon> [h_m])");
+  if (grp && *grp)
+    tell(conn, "grupul '%s' are casa %04X", grp, homeOf(fnv64(grp)));
+  for (uint16_t b : blocked)
+    if (b)
+      tell(conn, "ignor nodul %04X (X %04X ca sa anulezi)", b, b);
 }
 
-static void handleCmd(Phone &ph, char *s) {
+static void refreshAdv();
+
+static void savePos() {
+  Preferences pr;
+  pr.begin("festmesh", false);
+  pr.putBool("pos", posSet);
+  pr.putInt("lat", posLat);
+  pr.putInt("lon", posLon);
+  pr.putUChar("h", posH);
+  pr.putUChar("mapv", mapVer);
+  pr.end();
+  refreshAdv();
+}
+
+// Prin BLE, comenzile de configurare cer PIN-ul ca prim argument.
+// Intoarce restul argumentelor sau nullptr daca PIN-ul lipseste / e gresit.
+static char *checkPin(uint16_t conn, char *arg) {
+  if (conn == CONN_SERIAL)
+    return arg;
+  char pin[24];
+  int n = 0;
+  if (sscanf(arg, "%23s %n", pin, &n) < 1 || strcmp(pin, ADMIN_PIN) != 0) {
+    tell(conn, "[%s] PIN gresit", myName);
+    return nullptr;
+  }
+  return arg + n;
+}
+
+static void cmdPos(uint16_t conn, char *arg) {
+  if (conn != CONN_SERIAL && !*arg) { // doar citire: fara PIN
+    status(conn, nullptr);
+    return;
+  }
+  if (!(arg = checkPin(conn, arg)))
+    return;
+  if (!*arg) {
+    tell(conn, posSet ? "pozitie: %.7f %.7f, h %.1f m" : "pozitie: nesetata",
+         posLat / 1e7, posLon / 1e7, posH / 10.0f);
+    return;
+  }
+  if (strncmp(arg, "sterge", 6) == 0) {
+    posSet = false;
+    savePos();
+    tell(conn, "[%s] pozitie stearsa", myName);
+    return;
+  }
+  double lat, lon, h = 0;
+  int k = sscanf(arg, "%lf %lf %lf", &lat, &lon, &h);
+  if (k < 2 || lat < -90 || lat > 90 || lon < -180 || lon > 180 || h < 0 ||
+      h > 25.5) {
+    tell(conn, "folosire: P <lat> <lon> [h_m 0..25.5], ex. P 44.4351234 "
+               "26.1023456 3.5");
+    return;
+  }
+  posLat = (int32_t)llround(lat * 1e7);
+  posLon = (int32_t)llround(lon * 1e7);
+  posH = (uint8_t)lround(h * 10);
+  posSet = true;
+  savePos();
+  tell(conn, "[%s] pozitie salvata: %.7f %.7f, h %.1f m", myName, posLat / 1e7,
+       posLon / 1e7, posH / 10.0f);
+  logf("pozitie setata: %.7f %.7f h %.1f", posLat / 1e7, posLon / 1e7,
+       posH / 10.0f);
+}
+
+static void cmdMap(uint16_t conn, char *arg) {
+  if (!(arg = checkPin(conn, arg)))
+    return;
+  int v;
+  if (sscanf(arg, "%d", &v) != 1 || v < 0 || v > 255) {
+    tell(conn, "folosire: M <versiune 0..255>");
+    return;
+  }
+  mapVer = v;
+  savePos();
+  tell(conn, "[%s] versiune harta: %u", myName, mapVer);
+}
+
+static void handleText(uint16_t conn, char *s) {
   while (*s == ' ')
     s++;
-  // scoatem \r\n de la final
   for (int i = strlen(s) - 1;
        i >= 0 && (s[i] == '\r' || s[i] == '\n' || s[i] == ' '); i--)
     s[i] = 0;
@@ -543,147 +1114,184 @@ static void handleCmd(Phone &ph, char *s) {
   while (*arg == ' ')
     arg++;
 
-  if (c == 'J') {
-    char grp[NAME_LEN] = {0}, mem[NAME_LEN] = {0};
-    if (sscanf(arg, "%15s %15s", grp, mem) != 2) {
-      tell(ph.conn, "[%s] folosire: J <grup> <nume>", GW_NAME);
+  char grp[32], nume[32], prieten[32];
+  int pos = 0;
+  if (c == 'L') {
+    if (sscanf(arg, "%31s %31s %n", grp, nume, &pos) < 2) {
+      tell(conn, "folosire: L <grup> <nume> <text>");
       return;
     }
-    if (ph.joined)
-      registerPhone(ph, PT_UNREG);
-    copyName(ph.group, grp);
-    copyName(ph.member, mem);
-    ph.gid = fnv64(grp);
-    ph.joined = true;
-    registerPhone(ph);
-    tell(ph.conn, "[%s] %s in grupul %s, case: %s", GW_NAME, mem, grp,
-         homesStr(ph.gid).c_str());
-    logf("JOIN %s in %s (%s), case: %s", mem, grp, ph.addr,
-         homesStr(ph.gid).c_str());
-  } else if (c == 'P') {
-    if (!ph.joined) {
-      tell(ph.conn, "[%s] intai J <grup> <nume>", GW_NAME);
+    char blob[MAX_BLOB + 1];
+    int bl = snprintf(blob, sizeof(blob), "%s: %s", nume, arg + pos);
+    if (bl > (int)MAX_BLOB)
+      bl = MAX_BLOB;
+    startReq(conn, true, K_LOC, fnv64(grp), fnv32(nume, strlen(nume)), 0,
+             (const uint8_t *)blob, bl);
+  } else if (c == 'F') {
+    if (sscanf(arg, "%31s %31s %31s", grp, nume, prieten) != 3) {
+      tell(conn, "folosire: F <grup> <nume> <prieten>");
       return;
     }
-    size_t n = strlen(arg);
-    if (n > MAX_TEXT)
-      n = MAX_TEXT;
-    // 1) livrare locala: alti membri ai grupului pe acest gateway
-    for (auto &o : phones)
-      if (o.used && o.joined && &o != &ph && o.gid == ph.gid)
-        tell(o.conn, "%s@%s: %.*s", ph.member, GW_NAME, (int)n, arg);
-    // 2) la casa primara
-    const uint8_t *h[HOME_REPLICAS];
-    homesFor(ph.gid, h);
-    Packet p;
-    newPacket(p, PT_POS);
-    p.gid = ph.gid;
-    copyName(p.member, ph.member);
-    memcpy(p.origin, ownMac, 6);
-    p.tlen = n;
-    memcpy(p.text, arg, n);
-    sendTo(h[0], p);
-    tell(ph.conn, "[%s] trimis prin casa %s", GW_NAME, gwName(h[0]));
-    logf("POS %s -> casa %s: %.*s", ph.member, gwName(h[0]), (int)n, arg);
+    startReq(conn, true, K_FOCUS, fnv64(grp), fnv32(nume, strlen(nume)),
+             fnv32(prieten, strlen(prieten)), nullptr, 0);
   } else if (c == 'S') {
-    cmdStatus(ph);
-  } else if (c == 'L') {
-    if (ph.joined)
-      registerPhone(ph, PT_UNREG);
-    ph.joined = false;
-    tell(ph.conn, "[%s] ai iesit din grup", GW_NAME);
+    status(conn, arg);
+  } else if (c == 'P') {
+    cmdPos(conn, arg);
+  } else if (c == 'M') {
+    cmdMap(conn, arg);
+  } else if (c == 'X' && conn == CONN_SERIAL) {
+    uint16_t id = strtoul(arg, nullptr, 16);
+    for (auto &b : blocked)
+      if (b == id) {
+        b = 0;
+        tell(conn, "nu mai ignor %04X", id);
+        return;
+      }
+    for (auto &b : blocked)
+      if (!b) {
+        b = id;
+        tell(conn, "ignor %04X (simulez ca e in afara razei)", id);
+        return;
+      }
   } else {
-    tell(ph.conn, "[%s] comenzi: J <grup> <nume> | P <text> | S | L", GW_NAME);
+    tell(conn,
+         "comenzi: L <grup> <nume> <text> | F <grup> <nume> <prieten> | S "
+         "[grup] | P %s<lat> <lon> [h_m] | M %s<n>%s",
+         conn == CONN_SERIAL ? "" : "<pin> ", conn == CONN_SERIAL ? "" : "<pin> ",
+         conn == CONN_SERIAL ? " | X <id>" : "");
   }
 }
 
 // ---------------------------------------------------------------------------
-// BLE
+// BLE (Nordic UART, conexiuni scurte)
 // ---------------------------------------------------------------------------
-static void pushBle(uint8_t kind, uint16_t conn, const std::string &addr,
-                    const uint8_t *d = nullptr, size_t n = 0) {
-  BleEvt e = {};
+static void pushBle(uint8_t kind, uint16_t conn, const uint8_t *d = nullptr,
+                    size_t n = 0) {
+  BleEvt e;
   e.kind = kind;
   e.conn = conn;
-  strncpy(e.addr, addr.c_str(), sizeof(e.addr) - 1);
-  if (n > MAX_TEXT)
-    n = MAX_TEXT;
+  if (n > sizeof(e.data))
+    n = sizeof(e.data);
   e.len = n;
   if (n)
     memcpy(e.data, d, n);
-  e.data[n] = 0;
   xQueueSend(bleQ, &e, 0);
 }
 
 class ServerCB : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer *, NimBLEConnInfo &i) override {
-    pushBle(EV_CONN, i.getConnHandle(), i.getAddress().toString());
+    pushBle(EV_CONN, i.getConnHandle());
   }
   void onDisconnect(NimBLEServer *, NimBLEConnInfo &i, int) override {
-    pushBle(EV_DISC, i.getConnHandle(), i.getAddress().toString());
+    pushBle(EV_DISC, i.getConnHandle());
   }
 };
 
-class CmdCB : public NimBLECharacteristicCallbacks {
+class RxCB : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic *c, NimBLEConnInfo &i) override {
     NimBLEAttValue v = c->getValue();
-    pushBle(EV_WRITE, i.getConnHandle(), i.getAddress().toString(), v.data(),
-            v.length());
+    pushBle(EV_WRITE, i.getConnHandle(), v.data(), v.length());
   }
 };
-
-static void updateAdvertising() {
-  advDirty = false;
-  NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
-  adv->stop();
-  int n = phoneCount();
-  if (n >= MAX_PHONES) {
-    logf("PLIN (%d/%d): nu mai fac advertising", n, MAX_PHONES);
-    return;
-  }
-  char name[28];
-  snprintf(name, sizeof(name), "%s %d/%d", GW_NAME, n, MAX_PHONES);
-  NimBLEAdvertisementData ad, sr;
-  ad.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
-  ad.addServiceUUID(NimBLEUUID(SVC_UUID));
-  sr.setName(name);
-  adv->setAdvertisementData(ad);
-  adv->setScanResponseData(sr);
-  adv->start();
-}
 
 static void handleBle(BleEvt &e) {
   if (e.kind == EV_CONN) {
-    Phone *ph = nullptr;
-    for (auto &p : phones)
-      if (!p.used) {
-        ph = &p;
+    for (auto &c : conns)
+      if (!c.used) {
+        c = {true, e.conn, millis()};
         break;
       }
-    if (!ph) {
-      server->disconnect(e.conn);
-      return;
-    }
-    memset(ph, 0, sizeof(*ph));
-    ph->used = true;
-    ph->conn = e.conn;
-    strncpy(ph->addr, e.addr, sizeof(ph->addr) - 1);
-    logf("BLE conectat %s (%d/%d)", e.addr, phoneCount(), MAX_PHONES);
-    advDirty = true;
+    logf("BLE conectat (%d/%d)", server->getConnectedCount(),
+         NIMBLE_MAX_CONNECTIONS);
   } else if (e.kind == EV_DISC) {
-    Phone *ph = phoneByConn(e.conn);
-    if (ph) {
-      if (ph->joined)
-        registerPhone(*ph, PT_UNREG);
-      ph->used = false;
+    for (auto &c : conns)
+      if (c.used && c.h == e.conn)
+        c.used = false;
+    for (auto &p : pend)
+      if (p.used && p.conn == e.conn)
+        p.used = false;
+    logf("BLE deconectat (%d/%d)", server->getConnectedCount(),
+         NIMBLE_MAX_CONNECTIONS);
+  } else if (e.len) {
+    if (e.data[0] >= 0x20) { // text
+      char s[sizeof(e.data) + 1];
+      memcpy(s, e.data, e.len);
+      s[e.len] = 0;
+      handleText(e.conn, s);
+    } else {
+      handleBin(e.conn, e.data, e.len);
     }
-    logf("BLE deconectat %s (%d/%d)", e.addr, phoneCount(), MAX_PHONES);
-    advDirty = true;
-  } else {
-    Phone *ph = phoneByConn(e.conn);
-    if (ph)
-      handleCmd(*ph, e.data);
   }
+}
+
+static uint8_t
+currentLoad(uint32_t now) { // cereri pe minut (fereastra glisanta)
+  uint32_t el = now - reqBucketMs;
+  if (el >= 60000) {
+    reqPrev = el >= 120000 ? 0 : reqCur;
+    reqCur = 0;
+    reqBucketMs = now;
+    el = 0;
+  }
+  uint32_t est = reqCur + (uint32_t)reqPrev * (60000 - el) / 60000;
+  return est > 255 ? 255 : est;
+}
+
+static uint8_t advLoad = 0;
+static void setAdvData() {
+  NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+  NimBLEAdvertisementData ad, sr;
+  ad.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
+  ad.addServiceUUID(NimBLEUUID(NUS_SVC));
+  // 0xFFFF = company ID rezervat pentru teste
+  uint8_t md[6] = {0xFF,
+                   0xFF,
+                   (uint8_t)(myId & 0xFF),
+                   (uint8_t)(myId >> 8),
+                   (uint8_t)(int8_t)NimBLEDevice::getPower(),
+                   advLoad};
+  ad.setManufacturerData(md, sizeof(md));
+  sr.setName(myName);
+  if (posSet) {
+    uint8_t sd[10];
+    memcpy(sd, &posLat, 4); // little endian
+    memcpy(sd + 4, &posLon, 4);
+    sd[8] = posH;
+    sd[9] = mapVer;
+    sr.setServiceData(NimBLEUUID((uint16_t)POS_UUID16), sd, sizeof(sd));
+  }
+  adv->setAdvertisementData(ad);
+  adv->setScanResponseData(sr);
+}
+
+// Reaplica datele de advertising (dupa schimbarea incarcarii sau a pozitiei)
+static void refreshAdv() {
+  NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+  bool was = adv->isAdvertising();
+  if (was)
+    adv->stop();
+  setAdvData();
+  if (was)
+    adv->start();
+}
+
+static void maintainBle(uint32_t now) {
+  for (auto &c : conns)
+    if (c.used && now - c.sinceMs >= CONN_MAX_MS) {
+      logf("conexiune BLE prea lunga, o inchid");
+      server->disconnect(c.h);
+      c.sinceMs = now; // nu repetam pana vine EV_DISC
+    }
+  NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+  uint8_t load = currentLoad(now);
+  if (load != advLoad) {
+    advLoad = load;
+    refreshAdv();
+  }
+  if (!adv->isAdvertising() &&
+      server->getConnectedCount() < NIMBLE_MAX_CONNECTIONS)
+    adv->start();
 }
 
 // ---------------------------------------------------------------------------
@@ -692,73 +1300,70 @@ static void handleBle(BleEvt &e) {
 static void periodic() {
   uint32_t now = millis();
 
-  static uint32_t lastHello = 0;
-  if (now - lastHello >= HELLO_MS) {
-    lastHello = now;
-    Packet p;
-    newPacket(p, PT_HELLO);
-    p.magic = PKT_MAGIC;
-    p.seq = ++txSeq;
-    copyName(p.member, GW_NAME);
-    p.load = phoneCount();
-    p.maxp = MAX_PHONES;
-    esp_now_send(BCAST, (const uint8_t *)&p, PKT_HDR);
+  static uint32_t nextHello = 0;
+  if ((int32_t)(now - nextHello) >= 0) {
+    sendHello();
+    nextHello = now + HELLO_MS - HELLO_JITTER_MS + random(2 * HELLO_JITTER_MS);
   }
 
-  for (auto &g : gws)
-    if (g.used && g.up && (int32_t)(now - g.lastMs) >= (int32_t)GW_TIMEOUT_MS) {
-      g.up = false;
-      ringChanged = true;
-      logf("gateway DOWN: %s", g.name);
-      for (auto &ph : phones)
-        if (ph.used)
-          tell(ph.conn, "[%s] %s a cazut", GW_NAME, g.name);
-    }
-
-  // Reinregistrare: imediat cand se schimba inelul, altfel periodic
-  static uint32_t lastRefresh = 0;
-  if (ringChanged || now - lastRefresh >= REG_REFRESH_MS) {
-    if (ringChanged) {
-      for (auto &ph : phones)
-        if (ph.used && ph.joined)
-          tell(ph.conn, "[%s] inel schimbat, case noi: %s", GW_NAME,
-               homesStr(ph.gid).c_str());
-    }
-    ringChanged = false;
-    lastRefresh = now;
-    for (auto &ph : phones)
-      if (ph.used && ph.joined)
-        registerPhone(ph);
+  static uint32_t lastLinks = 0;
+  if (now - lastLinks >= 500) {
+    lastLinks = now;
+    updateLinks(now);
   }
 
-  // millis() proaspat: registerPhone() de mai sus poate seta lastMs > now
-  // (inregistrare locala), iar now - lastMs ar da underflow -> expirare falsa
-  now = millis();
-  for (auto &r : regs)
-    if (r.used && (int32_t)(now - r.lastMs) >= (int32_t)REG_TTL_MS) {
-      r.used = false;
-      logf("CASA: %s expirat", r.member);
-    }
+  uint32_t sinceLsa = now - lastLsaMs;
+  if ((lsaUrgent && sinceLsa >= LSA_MIN_GAP_MS) ||
+      (lsaSoft && sinceLsa >= LSA_SOFT_GAP_MS) || sinceLsa >= LSA_REFRESH_MS)
+    originateLsa();
 
-  // RSSI: avertizare cand telefonul scade sub prag (cu histerezis)
-  static uint32_t lastRssi = 0;
-  if (now - lastRssi >= 2000) {
-    lastRssi = now;
-    for (auto &ph : phones) {
-      if (!ph.used)
-        continue;
-      int8_t rssi = 0;
-      if (ble_gap_conn_rssi(ph.conn, &rssi) != 0)
-        continue;
-      if (!ph.weak && rssi < RSSI_WEAK) {
-        ph.weak = true;
-        tell(ph.conn, "[%s] semnal SLAB %d dBm: cauta alt gateway", GW_NAME,
-             rssi);
-        logf("%s rssi %d SLAB", ph.addr, rssi);
-      } else if (ph.weak && rssi > RSSI_OK) {
-        ph.weak = false;
-        tell(ph.conn, "[%s] semnal bun din nou %d dBm", GW_NAME, rssi);
+  static uint32_t lastSync = 0;
+  if (now - lastSync >= 50) {
+    lastSync = now;
+    syncStep();
+  }
+
+  static uint32_t lastRoute = 0;
+  if (topoDirty && now - lastRoute >= 100) {
+    lastRoute = now;
+    computeRoutes();
+  }
+
+  static uint32_t lastSec = 0;
+  if (now - lastSec < 1000)
+    return;
+  lastSec = now;
+
+  for (auto &l : db)
+    if (l.used && l.origin != myId && now - l.rxMs >= LSA_MAX_AGE_MS) {
+      logf("LSA %04X expirat", l.origin);
+      l.used = false;
+      topoDirty = true;
+    }
+  for (auto &e : entries)
+    if (e.used && now - e.ts >= ENTRY_TTL_MS && !focusActive(&e, now))
+      e.used = false;
+  for (auto &p : pend)
+    if (p.used && (int32_t)(now - p.deadline) >= 0) {
+      p.used = false;
+      sendErr(p.conn, p.text, 2);
+    }
+  maintainBle(now);
+}
+
+static void readSerial() {
+  static char line[200];
+  static size_t n = 0;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (n) {
+        line[n] = 0;
+        n = 0;
+        handleText(CONN_SERIAL, line);
       }
+    } else if (n < sizeof(line) - 1) {
+      line[n++] = c;
     }
   }
 }
@@ -768,52 +1373,95 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   pinMode(LED_PIN, OUTPUT);
+  ledWrite(false);
   nowQ = xQueueCreate(32, sizeof(NowItem));
   bleQ = xQueueCreate(16, sizeof(BleEvt));
+
+  Preferences pr;
+  pr.begin("festmesh", false);
+  bootCount = pr.getUInt("boot", 0) + 1;
+  pr.putUInt("boot", bootCount);
+  posSet = pr.getBool("pos", false);
+  posLat = pr.getInt("lat", 0);
+  posLon = pr.getInt("lon", 0);
+  posH = pr.getUChar("h", 0);
+  mapVer = pr.getUChar("mapv", 0);
+  pr.end();
 
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
   esp_wifi_set_promiscuous(true);
-  esp_wifi_set_channel(WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
   esp_wifi_set_promiscuous(false);
-  esp_wifi_get_mac(WIFI_IF_STA, ownMac);
+  esp_wifi_get_mac(WIFI_IF_STA, myMac);
+#ifdef NODE_ID
+  myId = NODE_ID;
+#else
+  myId = (myMac[4] << 8) | myMac[5];
+#endif
+  snprintf(myName, sizeof(myName), "FestGW-%04X", myId);
+  randomSeed(esp_random());
+
   if (esp_now_init() != ESP_OK)
     ESP.restart();
   esp_now_register_recv_cb(onNowRecv);
-  ensurePeer(BCAST);
+  addPeer(BCAST);
 
-  NimBLEDevice::init(GW_NAME);
+  NimBLEDevice::init(myName);
+  NimBLEDevice::setPower(BLE_TX_DBM);
   NimBLEDevice::setMTU(247);
   server = NimBLEDevice::createServer();
   server->setCallbacks(new ServerCB());
-  server->advertiseOnDisconnect(
-      false); // advertising-ul il controlam noi (incarcare)
-  NimBLEService *svc = server->createService(SVC_UUID);
-  svc->createCharacteristic(CMD_UUID,
+  server->advertiseOnDisconnect(true);
+  NimBLEService *svc = server->createService(NUS_SVC);
+  svc->createCharacteristic(NUS_RX,
                             NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR)
-      ->setCallbacks(new CmdCB());
-  evtChar = svc->createCharacteristic(EVT_UUID, NIMBLE_PROPERTY::NOTIFY);
+      ->setCallbacks(new RxCB());
+  txChar = svc->createCharacteristic(NUS_TX, NIMBLE_PROPERTY::NOTIFY);
   server->start();
+  NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+  adv->setMinInterval(ADV_ITVL_UNITS);
+  adv->setMaxInterval(ADV_ITVL_UNITS);
+  setAdvData();
+  adv->start();
 
-  Serial.printf(
-      "\n=== %s  MAC %02X:%02X:%02X:%02X:%02X:%02X  pozitie inel %08lX ===\n",
-      GW_NAME, ownMac[0], ownMac[1], ownMac[2], ownMac[3], ownMac[4], ownMac[5],
-      (unsigned long)fnv32(ownMac, 6));
+  originateLsa();
+  computeRoutes();
+  Serial.printf("\n=== %s  MAC %02X:%02X:%02X:%02X:%02X:%02X  boot #%lu ===\n",
+                myName, myMac[0], myMac[1], myMac[2], myMac[3], myMac[4],
+                myMac[5], (unsigned long)bootCount);
+  if (posSet)
+    Serial.printf("pozitie: %.7f %.7f, h %.1f m, harta v%u\n", posLat / 1e7,
+                  posLon / 1e7, posH / 10.0f, mapVer);
+  else
+    Serial.println("pozitie: NESETATA -> P <lat> <lon> [h_m]");
+  Serial.println("comenzi: L <grup> <nume> <text> | F <grup> <nume> <prieten> "
+                 "| S [grup] | P <lat> <lon> [h_m] | M <n> | X <id>");
 }
 
 void loop() {
   NowItem it;
-  while (xQueueReceive(nowQ, &it, 0) == pdTRUE)
-    handleNow(it);
+  while (xQueueReceive(nowQ, &it, 0) == pdTRUE) {
+    if (isBlocked(it.mac))
+      continue;
+    switch (it.buf[1]) {
+    case T_HELLO:
+      onHello(it);
+      break;
+    case T_LSA:
+      onLsa(it);
+      break;
+    case T_DATA:
+      onData(it);
+      break;
+    }
+  }
   BleEvt e;
   while (xQueueReceive(bleQ, &e, 0) == pdTRUE)
     handleBle(e);
-  if (advDirty)
-    updateAdvertising();
+  readSerial();
   periodic();
-  if (ledOn && (int32_t)(millis() - ledOffAt) >= 0) {
-    digitalWrite(LED_PIN, LOW);
-    ledOn = false;
-  }
+  if (ledOn && (int32_t)(millis() - ledOffAt) >= 0)
+    ledWrite(false);
   delay(1);
 }

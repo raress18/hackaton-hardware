@@ -32,7 +32,8 @@ telefon ──BLE──> gateway ──ESP-NOW──> ... ──ESP-NOW──> g
 
 - Prototip: ESP32 (~30 lei/buc.). În producție se poate trece pe hardware mai performant fără să se schimbe conceptul.
 - ESP32-S2 nu are Bluetooth – nu se folosește.
-- PlatformIO cu platforma **pioarduino** (Arduino core 3.x), bibliotecă **NimBLE-Arduino 2.x**.
+- PlatformIO cu Arduino core 3.x (fixat în `platformio.ini`: `platformio/espressif32@8.0.0`, care are deja
+  core 3.x; pioarduino merge și el), bibliotecă **NimBLE-Arduino 2.x**. Un singur mediu, `festgw`.
 - BLE și Wi-Fi împart antena pe ESP32: ESP-NOW poate pierde pachete când BLE e activ. Acceptabil,
   pentru că locațiile se retrimit periodic.
 
@@ -130,12 +131,23 @@ Toate valorile little endian.
 - Răspunsuri pe TX (telefonul negociază MTU 247):
   - `0x81 MEMBRI`: `0x81 | part(1) | ultim(1) | focusSec(2) | n(1) | n × { mid(4) | vârstă_sec(2) | len(1) | blob[len] }`.
     Fără număr total de părți: se adună până la `ultim = 1`. Telefonul nu apare în listă.
-    Membrii fără update de 3 min nu mai apar. O parte are cel mult ~227 B de intrări
+    Fiecare intrare are vârsta locației; **aplicația** decide cum o afișează (normal sub ~1 min,
+    gri / „ultima poziție cunoscută” peste). Casa păstrează locația 3 min de la ultimul update;
+    cât timp membrul e ținta unui focus activ, o păstrează și o trimite până la finalul focusului,
+    chiar dacă e mai veche (NOU, 12.12: motiv – un prieten care nu mai trimite e exact cazul în care
+    ultima poziție cunoscută contează). O parte are cel mult ~227 B de intrări
     (≈ 9 membri cu blob de 16 B; nu 4, cum s-a presupus inițial).
     *Plafonul fix presupune MTU 247 – pe iPhone nu încape; vezi „Platforma iOS → MTU”.*
   - `0x82 EROARE`: `0x82 | cod(1)`: 1 casa inaccesibilă, 2 casa n-a răspuns în 3 s, 3 cadru invalid, 4 gateway ocupat.
 - Advertising: UUID NUS + manufacturer data `FF FF | id(2) | putere_dBm(int8) | încărcare(uint8)`
   (încărcare = cereri/minut, plafonată la 255); scan response: numele `FestGW-XXXX`.
+  Interval de advertising fix: 100 ms (mai multe citiri RSSI pentru mediană).
+- (NOU, 12.12) **Poziția gateway-ului** pentru localizarea după RSSI, în scan response, ca **service data**
+  UUID16 `0xFFF0` (valoare de test): `lat(int32, grade×10⁷) | lon(int32, grade×10⁷) | h(uint8, dm) | versiune_hartă(uint8)`
+  = 10 B. Lipsește dacă poziția nu e setată. Nu e manufacturer data, pentru că Android păstrează o singură
+  intrare per ID de companie (`FF FF` e deja în advertising). Telefonul o citește la scanare (scanare **activă**),
+  fără conectare, și o ține în cache. Se setează o dată, la montare: `P <lat> <lon> [h_m]` (prin BLE:
+  `P <pin> ...`, PIN din `ADMIN_PIN`), salvată în NVS; `M <n>` = versiunea hărții.
 - `gid` = primii 8 B din SHA-256 al cheii de grup din QR (opaci pentru gateway). `mid` = 4 B aleatori,
   generați o dată la instalare.
 - Blob (opac pentru gateway), format curent, 16 B: `mid(4) | lat(int32, grade×10⁷) | lon(int32, grade×10⁷) | timestamp(uint32, s Unix)`.
@@ -190,6 +202,7 @@ exponențial între scanări** (0,6·vechi + 0,4·nou). Atenție și la limita A
 - NUS cu conexiuni scurte (închise după 10 s), protocolul binar de mai sus, timeout cerere 3 s, max 8 cereri în curs;
 - advertising cu manufacturer data (id, putere, încărcare);
 - mod text pentru teste (`L`, `F`, `S`, `X <id>` pentru simularea nodurilor din afara razei);
+- (12.12) poziția gateway-ului în NVS + scan response (`P`, `M`), advertising la 100 ms;
 - callback-urile BLE / ESP-NOW doar pun în cozi FreeRTOS; procesarea e în `loop()`.
 
 Ce NU e implementat încă: criptarea, releele / semnalul pasiv al telefoanelor (vezi mai jos).
