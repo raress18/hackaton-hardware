@@ -26,7 +26,8 @@
 //   0x01 LOC    gid(8) mid(4) blob(<=48)    salveaza locatia + raspuns
 //   0x02 FOCUS  gid(8) mid(4) tinta(4)      cere update rapid de la tinta +
 //   raspuns
-// Raspuns pe TX (notify; telefonul trebuie sa negocieze MTU >= 247):
+// Raspuns pe TX (notify; partile se impart dupa MTU-ul negociat, cel mult
+// MTU-3 octeti pe notificare; la MTU 247 ~4 membri cu blob de 46 B / parte):
 //   0x81 MEMBRI part(1) ultim(1) focusSec(2) n(1) {mid(4) varstaSec(2) len(1)
 //   blob}*n
 //        focusSec > 0: cineva din grup te urmareste, trimite des inca focusSec
@@ -46,6 +47,8 @@
 //   L <grup> <nume> <text>      trimite "locatia" <text> la casa grupului
 //   F <grup> <nume> <prieten>   mod focus pe <prieten>
 //   S [grup]                    stare: vecini, ETX, rute (+ casa grupului)
+//   H <hex>                     cadru binar scris ca text (ex. H 0172B6...),
+//                               raspuns binar ca la telefon; pentru teste
 //   P <lat> <lon> [h_m]         seteaza pozitia gateway-ului (salvata in NVS)
 //   P sterge                    sterge pozitia;  P  -> afiseaza pozitia
 //   M <n>                       versiunea hartii anuntata (0..255)
@@ -68,6 +71,9 @@
 #include <stdarg.h>
 #include <stddef.h>
 
+#ifndef ESPNOW_MBPS
+#define ESPNOW_MBPS 24  // 1 = implicit ESP-NOW; 6/9/12/18/24/36/48/54 = 802.11g
+#endif
 #ifndef ESPNOW_CHANNEL
 #define ESPNOW_CHANNEL 1
 #endif
@@ -257,6 +263,7 @@ struct Pend { // cereri ale telefoanelor conectate aici, in asteptarea casei
   uint16_t req, conn;
   uint32_t deadline;
   uint8_t got;
+  uint8_t outPart; // numarul urmatoarei parti 0x81 trimise telefonului
 };
 static Pend pend[MAX_PENDING];
 
@@ -401,6 +408,26 @@ static void onNowRecv(const esp_now_recv_info_t *info, const uint8_t *d,
   xQueueSend(nowQ, &it, 0);
 }
 
+// Rata PHY ESP-NOW (F5). Implicit 1 Mbps (802.11b) satureaza canalul la scara
+// mare (simulari ns-3); la 24 Mbps (802.11g OFDM) un cadru sta ~10x mai putin
+// in aer, cu pretul unei raze mai mici (~60-70 m fata de ~100 m in ns-3).
+// Se aplica per peer, inclusiv pe peer-ul de broadcast (HELLO, LSA).
+// Receptia merge la orice rata, deci placi cu rate diferite se aud intre ele.
+static bool espnowRate(wifi_phy_mode_t &mode, wifi_phy_rate_t &rate) {
+  mode = WIFI_PHY_MODE_11G;
+  switch (ESPNOW_MBPS) {
+  case 6: rate = WIFI_PHY_RATE_6M; return true;
+  case 9: rate = WIFI_PHY_RATE_9M; return true;
+  case 12: rate = WIFI_PHY_RATE_12M; return true;
+  case 18: rate = WIFI_PHY_RATE_18M; return true;
+  case 24: rate = WIFI_PHY_RATE_24M; return true;
+  case 36: rate = WIFI_PHY_RATE_36M; return true;
+  case 48: rate = WIFI_PHY_RATE_48M; return true;
+  case 54: rate = WIFI_PHY_RATE_54M; return true;
+  default: return false;  // 1 sau valoare necunoscuta -> implicit (1 Mbps)
+  }
+}
+
 static void addPeer(const uint8_t *mac) {
   if (esp_now_is_peer_exist(mac))
     return;
@@ -408,7 +435,15 @@ static void addPeer(const uint8_t *mac) {
   memcpy(p.peer_addr, mac, 6);
   p.channel = ESPNOW_CHANNEL;
   p.ifidx = WIFI_IF_STA;
-  esp_now_add_peer(&p);
+  if (esp_now_add_peer(&p) != ESP_OK)
+    return;
+  esp_now_rate_config_t rc = {};
+  if (espnowRate(rc.phymode, rc.rate)) {
+    esp_err_t e = esp_now_set_peer_rate_config(mac, &rc);
+    if (e != ESP_OK)
+      logf("rata ESP-NOW %d Mbps refuzata (err 0x%x), raman la 1 Mbps",
+           ESPNOW_MBPS, e);
+  }
 }
 
 static bool rawSend(const uint8_t *mac, const void *d, size_t n) {
@@ -907,6 +942,64 @@ static Pend *pendFind(uint16_t req) {
   return nullptr;
 }
 
+// Notificare cu reincercare: coada NimBLE se poate umple la mai multe parti la
+// rand (mai ales la MTU mic, cand sunt mai multe parti).
+static bool notifyRetry(uint16_t conn, const uint8_t *d, size_t n) {
+  for (int i = 0; i < 5; i++) {
+    if (txChar->notify(d, n, conn))
+      return true;
+    delay(10);
+  }
+  logf("notify esuat catre conexiunea %u (%u B)", conn, (unsigned)n);
+  return false;
+}
+
+// F6: o parte de la casa (dimensionata pentru ESP-NOW, ~227 B de intrari) e
+// reimpartita dupa MTU-ul negociat de telefon: fiecare notificare are cel mult
+// MTU - 3 octeti (6 B antet 0x81 + intrari intregi). Partile se renumeroteaza
+// local; ultim = 1 doar pe ultima bucata a ultimei parti de la casa. Formatul
+// 0x81 nu se schimba: telefonul aduna oricum pana la ultim = 1.
+static void sendMembers(Pend &p, const ReplyHdr &rh, const uint8_t *ents,
+                        size_t elen) {
+  uint16_t mtu = server->getPeerMTU(p.conn);
+  size_t maxPay = mtu > 3 ? mtu - 3 : 20;
+  if (maxPay > 244)
+    maxPay = 244;
+  uint8_t out[256];
+  size_t off = 6;
+  uint8_t n = 0;
+  auto flush = [&](bool last) {
+    out[0] = 0x81;
+    out[1] = p.outPart++;
+    out[2] = last;
+    memcpy(out + 3, &rh.focusSec, 2);
+    out[5] = n;
+    notifyRetry(p.conn, out, off);
+    off = 6;
+    n = 0;
+  };
+  size_t i = 0;
+  for (int k = 0; k < rh.n; k++) {
+    size_t need = sizeof(ReplyEnt) + ents[i + offsetof(ReplyEnt, len)];
+    if (6 + need > maxPay) {
+      logf("MTU %u prea mic pentru o intrare de %u B, o sar", mtu,
+           (unsigned)need);
+      i += need;
+      continue;
+    }
+    if (off + need > maxPay)
+      flush(false);
+    memcpy(out + off, ents + i, need);
+    off += need;
+    n++;
+    i += need;
+  }
+  // ultima bucata: se trimite si goala daca e ultima parte (telefonul primeste
+  // mereu ultim = 1); bucatile goale din mijloc nu se trimit
+  if (n || rh.last)
+    flush(rh.last);
+}
+
 static void onReply(const uint8_t *b, size_t blen) {
   if (blen < sizeof(ReplyHdr))
     return;
@@ -940,15 +1033,7 @@ static void onReply(const uint8_t *b, size_t blen) {
         tell(p->conn, "[%s] %u prieteni", myName, p->got);
     }
   } else if (p->conn != CONN_SERIAL) {
-    uint8_t out[FRAME_MAX];
-    out[0] = 0x81;
-    out[1] = rh.part;
-    out[2] = rh.last;
-    memcpy(out + 3, &rh.focusSec, 2);
-    out[5] = rh.n;
-    size_t elen = blen - sizeof(ReplyHdr);
-    memcpy(out + 6, b + sizeof(ReplyHdr), elen);
-    txChar->notify(out, 6 + elen, p->conn);
+    sendMembers(*p, rh, b + sizeof(ReplyHdr), off - sizeof(ReplyHdr));
   }
   if (rh.last)
     p->used = false;
@@ -1039,8 +1124,11 @@ static void handleBin(uint16_t conn, const uint8_t *d, size_t len) {
 
 static void status(uint16_t conn, const char *grp) {
   uint32_t now = millis();
-  tell(conn, "[%s] boot #%lu, canal %d, BLE %d/%d", myName,
-       (unsigned long)bootCount, ESPNOW_CHANNEL, server->getConnectedCount(),
+  wifi_phy_mode_t m;
+  wifi_phy_rate_t r;
+  tell(conn, "[%s] boot #%lu, canal %d, ESP-NOW %d Mbps, BLE %d/%d", myName,
+       (unsigned long)bootCount, ESPNOW_CHANNEL, espnowRate(m, r) ? ESPNOW_MBPS : 1,
+       server->getConnectedCount(),
        NIMBLE_MAX_CONNECTIONS);
   for (auto &n : nbrs)
     if (n.used)
@@ -1177,6 +1265,31 @@ static void handleText(uint16_t conn, char *s) {
     }
     startReq(conn, true, K_FOCUS, groupGid(grp), fnv32(nume, strlen(nume)),
              fnv32(prieten, strlen(prieten)), nullptr, 0);
+  } else if (c == 'H') {
+    // test: cadru binar scris ca hex, pentru terminale care trimit doar text
+    // (ex. "H 0172B6..." = cererea 0x01); raspunsul vine binar, ca la telefon
+    uint8_t bin[sizeof(((BleEvt *)0)->data)];
+    size_t n = 0;
+    int hi = -1;
+    for (char *q = arg; *q && n < sizeof(bin); q++) {
+      int v = isxdigit((unsigned char)*q)
+                  ? (isdigit((unsigned char)*q) ? *q - '0'
+                                                : (toupper(*q) - 'A' + 10))
+                  : -1;
+      if (v < 0)
+        continue; // ignora spatii, '-', ':'
+      if (hi < 0)
+        hi = v;
+      else {
+        bin[n++] = (uint8_t)(hi << 4 | v);
+        hi = -1;
+      }
+    }
+    if (!n || hi >= 0) {
+      tell(conn, "folosire: H <octeti hex>");
+      return;
+    }
+    handleBin(conn, bin, n);
   } else if (c == 'S') {
     status(conn, arg);
   } else if (c == 'P') {
